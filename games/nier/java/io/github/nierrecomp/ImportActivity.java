@@ -26,7 +26,7 @@ import java.io.File;
  */
 public class ImportActivity extends Activity {
     static final String EXTRA_BASE = "base", EXTRA_BASE_NAME = "base_name", EXTRA_UPDATE = "update",
-            EXTRA_UPDATE_NAME = "update_name";
+            EXTRA_UPDATE_NAME = "update_name", EXTRA_CPK = "cpk_path", EXTRA_MAIN = "main_path";
 
     TextView status;
     ProgressBar bar;
@@ -92,11 +92,42 @@ public class ImportActivity extends Activity {
     }
 
     void start() {
+        final String cpkPath = getIntent().getStringExtra(EXTRA_CPK);
+        final String mainPath = getIntent().getStringExtra(EXTRA_MAIN);
+        final File data = Launcher.dataDir(), work = new File(getCacheDir(), "import");
+        running = true;
+        if (cpkPath != null && mainPath != null) {
+            status.setText(t("Traduciendo shaders…", "Translating shaders…"));
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    int rc;
+                    String error = "";
+                    try {
+                        int jobs = Math.max(2, Runtime.getRuntime().availableProcessors());
+                        data.mkdirs();
+                        rc = Importer.runShaders(cpkPath, mainPath, data.getPath(), work.getPath(), jobs);
+                        if (rc != 0) error = Importer.error();
+                    } catch (Exception e) {
+                        rc = 1;
+                        error = String.valueOf(e.getMessage());
+                    }
+                    final int result = rc;
+                    final String message = error;
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            done(result, message);
+                        }
+                    });
+                }
+            }).start();
+            poll();
+            return;
+        }
         final Uri base = Uri.parse(getIntent().getStringExtra(EXTRA_BASE)), update = Uri.parse(getIntent().getStringExtra(EXTRA_UPDATE));
         final String baseName = getIntent().getStringExtra(EXTRA_BASE_NAME), updateName = getIntent().getStringExtra(EXTRA_UPDATE_NAME);
         final File keys = Launcher.keysFile(this, "prod.keys"), titleKeys = Launcher.keysFile(this, "title.keys");
-        final File data = Launcher.dataDir(), work = new File(getCacheDir(), "import");
-        running = true;
         status.setText(t("Abriendo el juego…", "Opening the game…"));
         new Thread(new Runnable() {
             @Override

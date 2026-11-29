@@ -152,6 +152,49 @@ int run(int base_fd, const std::string& base_name, int update_fd, const std::str
     return 0;
 }
 
+int run_shaders_only(const std::string& cpk_path, const std::string& main_path, const std::string& data_dir,
+                     const std::string& work_dir, int jobs) {
+    g_cancel = false;
+    g_phase = 2, g_done = 0, g_total = 0;
+    {
+        std::lock_guard lk(g_error_lock);
+        g_error.clear();
+    }
+    std::string id = build_id(main_path);
+    if (id.empty()) return fail("cannot read exefs/main");
+    remove_tree(work_dir);
+    mkdir(work_dir.c_str(), 0700);
+    const std::string extracted = work_dir + "/shaders";
+    std::string err;
+    long blocks = nier::extract_shaders(cpk_path, extracted, [](int d, int t) { g_done = d, g_total = t; }, err);
+    if (blocks < 0) return fail(err);
+    g_phase = 3, g_done = 0, g_total = int(blocks);
+    void* lib = dlopen("libspirvharness.so", RTLD_NOW);
+    if (!lib) return fail(std::string("the shader translator is missing: ") + dlerror());
+    auto harness = reinterpret_cast<HarnessMain>(dlsym(lib, "spirv_harness_main"));
+    g_harness_progress = reinterpret_cast<HarnessProgress>(dlsym(lib, "spirv_harness_progress"));
+    if (!harness || !g_harness_progress) return fail("the shader translator is incomplete");
+    const std::string out_new = data_dir + "/spirv.new";
+    remove_tree(out_new);
+    std::string jobs_s = std::to_string(jobs > 0 ? jobs : 4);
+    const char* args[] = {"--batch", extracted.c_str(), "--out", out_new.c_str(), "--jobs", jobs_s.c_str(), "--no-val"};
+    int rc = harness(int(sizeof args / sizeof args[0]), args);
+    if (rc != 0) return fail("the shader translation failed (code " + std::to_string(rc) + ")");
+    g_phase = 4;
+    const std::string out = data_dir + "/spirv", old = data_dir + "/spirv.old";
+    remove_tree(old);
+    rename(out.c_str(), old.c_str());
+    if (rename(out_new.c_str(), out.c_str()) != 0) return fail("cannot write " + out);
+    remove_tree(old);
+    remove_tree(work_dir);
+    if (FILE* f = std::fopen((out + "/import.txt").c_str(), "w")) {
+        std::fprintf(f, "extracted\nextracted\n%s\n%ld shaders\n", id.c_str(), blocks);
+        std::fclose(f);
+    }
+    g_phase = 5;
+    return 0;
+}
+
 }  // namespace
 
 extern "C" {
@@ -162,6 +205,12 @@ JNIEXPORT jint JNICALL Java_io_github_nierrecomp_Importer_run(JNIEnv* env, jclas
                                                               jint jobs) {
     return run(base_fd, jstr(env, base_name), update_fd, jstr(env, update_name), jstr(env, keys), jstr(env, title_keys),
                jstr(env, data_dir), jstr(env, work_dir), jobs);
+}
+
+JNIEXPORT jint JNICALL Java_io_github_nierrecomp_Importer_runShaders(JNIEnv* env, jclass, jstring cpk_path,
+                                                                      jstring main_path, jstring data_dir,
+                                                                      jstring work_dir, jint jobs) {
+    return run_shaders_only(jstr(env, cpk_path), jstr(env, main_path), jstr(env, data_dir), jstr(env, work_dir), jobs);
 }
 
 JNIEXPORT jintArray JNICALL Java_io_github_nierrecomp_Importer_progress(JNIEnv* env, jclass) {

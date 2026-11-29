@@ -10,6 +10,9 @@ final class Importer {
     static native int run(int baseFd, String baseName, int updateFd, String updateName, String keysPath,
                           String titleKeysPath, String dataDir, String workDir, int jobs);
 
+    /** Blocking: 0 when shaders are translated from an already-extracted data000.cpk + exefs/main. */
+    static native int runShaders(String cpkPath, String mainPath, String dataDir, String workDir, int jobs);
+
     /** {phase, done, total}: 1 importing the game (MiB), 2 extracting the shaders, 3 translating them, 4 finishing, 5 done. */
     static native int[] progress();
 

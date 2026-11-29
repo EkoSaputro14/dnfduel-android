@@ -22,6 +22,7 @@
 #endif
 
 #include <nx/runtime.h>
+#include "paths_cfg.h"
 
 #include "game_image.h"
 #include "platform.h"
@@ -301,11 +302,17 @@ void QueryMountRomCacheSize(CPU& c) {
     c.x[0] = kOk;
 }
 
+static fs::path romfs_root() {
+    std::string custom = read_custom_path(plat::data_root(), "romfs");
+    return custom.empty() ? (data_root() / "extract" / "romfs") : fs::u8path(custom);
+}
+
 static fs::path dlc_dir_for(int index) {
     std::error_code ec;
     fs::path numbered = data_root() / "aoc" / std::to_string(index);
     if (fs::is_directory(numbered, ec)) return numbered;
-    return data_root() / "dlc_romfs";
+    std::string custom = read_custom_path(plat::data_root(), "dlc");
+    return custom.empty() ? (data_root() / "dlc_romfs") : fs::u8path(custom);
 }
 
 static std::vector<int> aoc_indices() {
@@ -321,7 +328,8 @@ static std::vector<int> aoc_indices() {
             if (end != n.c_str() && *end == '\0' && v > 0 && v < 4096) out.push_back(int(v));
         }
     }
-    fs::path dlc = data_root() / "dlc_romfs";
+    std::string custom_dlc = read_custom_path(plat::data_root(), "dlc");
+    fs::path dlc = custom_dlc.empty() ? (data_root() / "dlc_romfs") : fs::u8path(custom_dlc);
     if (out.empty() && fs::is_directory(dlc, ec)) {
         for (const auto& e : fs::directory_iterator(dlc, ec)) {
             (void)e;
@@ -364,11 +372,13 @@ void MountRom(CPU& c) {
     std::string name = cstr(c.x[0]);
     scan_mods();
     if (game_image()) {
-        g_mounts[name] = data_root() / "extract" / "romfs";
+        g_mounts[name] = romfs_root();
         g_image_mounts[name] = true;
         log("fs: mounted %s: -> the game file's RomFS", name.c_str());
     } else {
-        mount(name, data_root() / "extract" / "romfs");
+        fs::path rr = romfs_root();
+        mount(name, rr);
+        log("fs: mounted %s: -> %s", name.c_str(), rr.string().c_str());
     }
     c.x[0] = kOk;
 }
@@ -891,7 +901,7 @@ std::string read_game_file(const std::string& relative_to_romfs) {
         s.resize(size_t(img->read(*e, 0, s.data(), e->size)));
         return s;
     }
-    FILE* f = plat::fopen_utf8(utf8(data_root() / "extract" / "romfs" / fs::u8path(relative_to_romfs)), "rb");
+    FILE* f = plat::fopen_utf8(utf8(romfs_root() / fs::u8path(relative_to_romfs)), "rb");
     if (!f) return {};
     std::string s;
     char buf[65536];

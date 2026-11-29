@@ -15,6 +15,7 @@ namespace fs = std::filesystem;
 #include <nx/runtime.h>
 
 #include "kernel.h"
+#include "paths_cfg.h"
 #include "platform.h"
 
 #if NX_NCE
@@ -162,7 +163,8 @@ void boot() {
     // read in place (game_image.h), else from the data folder's exefs/.
     nce::init();
     static std::vector<std::unique_ptr<nce::NsoModule>> nso;
-    const std::string exefs = plat::data_root() + "/exefs";
+    const std::string custom_exefs = read_custom_path(plat::data_root(), "exefs");
+    const std::string exefs = custom_exefs.empty() ? (plat::data_root() + "/exefs") : custom_exefs;
     const nxi::GameImage* image = game_image();
 
     auto find_mod_exefs = [](const std::string& name) -> std::string {

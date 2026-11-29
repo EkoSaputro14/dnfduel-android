@@ -18,6 +18,11 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
       - name: Install Android NDK 28.2 and Build Tools 35
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
@@ -29,9 +34,23 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/vulkan-headers
           ln -s /tmp/vulkan-headers/include /tmp/vulkan-headers/Include
-          mkdir -p private/third_party
+          mkdir -p private/third_party/ryubing
           curl -sSL https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz | tar -xz -C private/third_party
-          ls -la private/third_party/opus-1.5.2/CMakeLists.txt
+          curl -sSL https://codeberg.org/Software_arch/Ryubing/archive/a82350bb77.tar.gz | tar -xz -C private/third_party/ryubing --strip-components=1
+          ls -la private/third_party/opus-1.5.2/CMakeLists.txt private/third_party/ryubing/src/Ryujinx.Graphics.Shader/Ryujinx.Graphics.Shader.csproj
+
+      - name: Build libspirvharness.so
+        run: |
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          OUT="private/build/spirv_harness_android_nier"
+          dotnet publish tools/maxwell/spirv_harness/SpirvHarness.csproj -c Release -r linux-bionic-arm64 \
+            -p:NxBuildDir=spirv_harness_android_nier -p:PublishAot=true -p:NativeLib=Shared -p:OutputType=Library \
+            -p:DisableUnsupportedError=true -p:PublishAotUsingRuntimePack=true \
+            -p:CppCompilerAndLinker=aarch64-linux-android29-clang -p:ObjCopyName=llvm-objcopy \
+            -p:StripSymbols=true -o "$OUT/publish"
+          cp "$OUT/publish/spirv_harness.so" "$OUT/libspirvharness.so"
+          ls -lh "$OUT/libspirvharness.so"
 
       - name: Configure and Build Native Libraries
         env:
@@ -60,6 +79,7 @@ jobs:
 
           "$STRIP" --strip-unneeded -o "$OUT/lib/arm64-v8a/libnier.so" build-android/libnier.so
           "$STRIP" --strip-unneeded -o "$OUT/lib/arm64-v8a/libnierimport.so" build-android/libnierimport.so
+          "$STRIP" --strip-unneeded -o "$OUT/lib/arm64-v8a/libspirvharness.so" private/build/spirv_harness_android_nier/libspirvharness.so
           for h in libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
             "$STRIP" --strip-unneeded -o "$OUT/lib/arm64-v8a/$h" "build-android/adrenotools/src/hook/$h"
           done

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <filesystem>
 #include "ipc.h"
+#include "paths_cfg.h"
 #include "platform.h"
 #include <nx/cpu.h>
 #include <nx/runtime.h>
@@ -57,7 +58,8 @@ ServiceRegistrar r_aoc("aoc:u", [] {
     return make("aoc:u", [](Service& s) {
         auto has_dlc = []() -> uint32_t {
             std::error_code ec;
-            fs::path dlc = fs::path(plat::data_root()) / "dlc_romfs";
+            std::string custom = read_custom_path(plat::data_root(), "dlc");
+            fs::path dlc = custom.empty() ? (fs::path(plat::data_root()) / "dlc_romfs") : fs::u8path(custom);
             if (fs::is_directory(dlc, ec))
                 for (const auto& e : fs::directory_iterator(dlc, ec)) {
                     (void)e;

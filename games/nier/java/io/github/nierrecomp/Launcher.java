@@ -2,7 +2,6 @@ package io.github.nierrecomp;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.ProgressDialog;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.DialogInterface;
@@ -281,13 +280,33 @@ public class Launcher extends Activity {
     // What the game needs in the data folder: the game's files (extract/romfs, with its CPKs), the translated shaders
     // (spirv/, results.tsv holds their records) and the game's code: analysis/main.bin for the recompiled build (the
     // runtime's loader.cpp), exefs/main for the native one.
+    static File customDir(String key, String fallbackRel) {
+        File d = dataDir();
+        File cfg = new File(d, "paths.txt");
+        if (cfg.canRead()) {
+            try (BufferedReader br = new BufferedReader(new FileReader(cfg))) {
+                String prefix = key + "=";
+                for (String line; (line = br.readLine()) != null; ) {
+                    if (line.startsWith(prefix)) {
+                        File f = new File(line.substring(prefix.length()).trim());
+                        if (f.isDirectory()) return f;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return new File(d, fallbackRel);
+    }
+
     List<String> missingData() {
         List<String> missing = new ArrayList<>();
         File d = dataDir();
-        if (!new File(d, "extract/romfs/data000.cpk").canRead()) missing.add("extract/romfs/data000.cpk");
+        File romfs = customDir("romfs", "extract/romfs");
+        File exefs = customDir("exefs", "exefs");
+        if (!new File(romfs, "data000.cpk").canRead()) missing.add("extract/romfs/data000.cpk");
         if (!new File(d, "spirv/results.tsv").canRead()) missing.add("spirv/results.tsv");
-        if (!new File(d, "exefs/main").canRead()) missing.add("exefs/main");
-        if (!new File(d, "exefs/sdk").canRead()) missing.add("exefs/sdk");
+        if (!new File(exefs, "main").canRead()) missing.add("exefs/main");
+        if (!new File(exefs, "sdk").canRead()) missing.add("exefs/sdk");
         return missing;
     }
 
@@ -298,7 +317,7 @@ public class Launcher extends Activity {
 
     // Null when exefs/main is missing or a valid NSO image (US/EU/JP/Asia builds are all accepted).
     String wrongBuild() {
-        File main = new File(dataDir(), "exefs/main");
+        File main = new File(customDir("exefs", "exefs"), "main");
         if (!main.canRead()) return null;
         byte[] magic = new byte[4];
         try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(main, "r")) {
@@ -1017,144 +1036,93 @@ public class Launcher extends Activity {
         else if (request == PICK_EXTRACTED) importExtractedFolder(data.getData());
     }
 
-    static void walkExtractedTree(android.content.ContentResolver cr, Uri tree, String docId, String path,
-                                  Map<String, Uri> files, Map<String, Long> sizes) {
-        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
-        String[] cols = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE};
-        try (Cursor c = cr.query(children, cols, null, null, null)) {
-            if (c == null) return;
-            while (c.moveToNext()) {
-                String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
-                long sz = c.isNull(3) ? -1L : c.getLong(3);
-                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    walkExtractedTree(cr, tree, id, path + name + "/", files, sizes);
-                } else {
-                    String full = path + name;
-                    files.put(full, DocumentsContract.buildDocumentUriUsingTree(tree, id));
-                    sizes.put(full, sz);
-                }
-            }
-        }
+    static File treeToRealDir(Uri tree) {
+        String id = DocumentsContract.getTreeDocumentId(tree);
+        int colon = id.indexOf(':');
+        String vol = colon >= 0 ? id.substring(0, colon) : id;
+        String sub = colon >= 0 ? id.substring(colon + 1) : "";
+        File base = "primary".equalsIgnoreCase(vol)
+                ? Environment.getExternalStorageDirectory()
+                : new File("/storage/" + vol);
+        File dir = sub.isEmpty() ? base : new File(base, sub);
+        return dir.isDirectory() ? dir : null;
     }
 
-    static File extractedTarget(File dataRoot, String relPath) {
-        String lower = relPath.toLowerCase(Locale.ROOT);
-        int idx;
-        if ((idx = lower.indexOf("/dlc_romfs/")) >= 0) {
-            return new File(dataRoot, "dlc_romfs/" + relPath.substring(idx + "/dlc_romfs/".length()));
+    static void scanExtractedDir(File dir, int depth, File[] out) {
+        // out[0] = exefs, out[1] = romfs, out[2] = dlc
+        if (dir == null || !dir.isDirectory() || depth > 2) return;
+        String name = dir.getName().toLowerCase(Locale.ROOT);
+        if (out[0] == null && new File(dir, "main").isFile() && new File(dir, "sdk").isFile()) out[0] = dir;
+        if (out[1] == null && new File(dir, "data000.cpk").isFile()) out[1] = dir;
+        if (out[2] == null && ((name.contains("dlc") || name.equals("aoc")) && dir.listFiles() != null
+                && dir.listFiles().length > 0 || new File(dir, "data500.cpk").isFile())) {
+            out[2] = dir;
         }
-        if (lower.startsWith("dlc_romfs/")) {
-            return new File(dataRoot, "dlc_romfs/" + relPath.substring("dlc_romfs/".length()));
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            if (k.isDirectory()) scanExtractedDir(k, depth + 1, out);
         }
-        if ((idx = lower.indexOf("/aoc/")) >= 0) {
-            return new File(dataRoot, "dlc_romfs/" + relPath.substring(idx + "/aoc/".length()));
-        }
-        if (lower.startsWith("aoc/")) {
-            return new File(dataRoot, "dlc_romfs/" + relPath.substring("aoc/".length()));
-        }
-        if ((idx = lower.indexOf("/exefs/")) >= 0) {
-            return new File(dataRoot, "exefs/" + relPath.substring(idx + "/exefs/".length()));
-        }
-        if (lower.startsWith("exefs/")) {
-            return new File(dataRoot, "exefs/" + relPath.substring("exefs/".length()));
-        }
-        if ((idx = lower.indexOf("/romfs/")) >= 0) {
-            return new File(dataRoot, "extract/romfs/" + relPath.substring(idx + "/romfs/".length()));
-        }
-        if (lower.startsWith("romfs/")) {
-            return new File(dataRoot, "extract/romfs/" + relPath.substring("romfs/".length()));
-        }
-        String base = relPath.contains("/") ? relPath.substring(relPath.lastIndexOf('/') + 1) : relPath;
-        String baseLower = base.toLowerCase(Locale.ROOT);
-        if (baseLower.equals("main") || baseLower.equals("main.npdm") || baseLower.equals("sdk")
-                || baseLower.startsWith("subsdk") || baseLower.equals("rtld")) {
-            return new File(dataRoot, "exefs/" + base);
-        }
-        if (baseLower.matches("data5[0-9]{2}\\.cpk")) {
-            return new File(dataRoot, "dlc_romfs/" + base);
-        }
-        if (baseLower.matches("data[0-9]{3}\\.cpk") || lower.contains("/sound/") || lower.startsWith("sound/")
-                || lower.contains("/movie/") || lower.startsWith("movie/")
-                || lower.contains("/movie_logo/") || lower.startsWith("movie_logo/")
-                || lower.contains("/enlighten/") || lower.startsWith("enlighten/")) {
-            return new File(dataRoot, "extract/romfs/" + relPath);
-        }
-        return null;
     }
 
     void importExtractedFolder(final Uri tree) {
-        final ProgressDialog dlg = new ProgressDialog(this);
-        dlg.setTitle(t("Importando archivos", "Importing files"));
-        dlg.setMessage(t("Escaneando carpeta…", "Scanning folder…"));
-        dlg.setCancelable(false);
-        dlg.show();
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                int copied = 0, skipped = 0;
-                String err = null;
-                try {
-                    android.content.ContentResolver cr = getContentResolver();
-                    String rootId = DocumentsContract.getTreeDocumentId(tree);
-                    Map<String, Uri> files = new LinkedHashMap<>();
-                    Map<String, Long> sizes = new LinkedHashMap<>();
-                    walkExtractedTree(cr, tree, rootId, "", files, sizes);
-                    File data = dataDir();
-                    data.mkdirs();
-                    byte[] buf = new byte[1 << 20];
-                    int total = files.size(), cur = 0;
-                    for (Map.Entry<String, Uri> e : files.entrySet()) {
-                        cur++;
-                        File dst = extractedTarget(data, e.getKey());
-                        if (dst == null) continue;
-                        long expected = sizes.containsKey(e.getKey()) ? sizes.get(e.getKey()) : -1L;
-                        if (dst.exists() && expected >= 0 && dst.length() == expected) {
-                            skipped++;
-                            continue;
-                        }
-                        final int idx = cur, tot = total;
-                        final String name = dst.getName();
-                        runOnUiThread(new Runnable() {
-                            @Override
-                            public void run() {
-                                dlg.setMessage(name + " (" + idx + "/" + tot + ")");
-                            }
-                        });
-                        if (dst.getParentFile() != null) dst.getParentFile().mkdirs();
-                        try (InputStream in = cr.openInputStream(e.getValue());
-                             OutputStream out = new FileOutputStream(dst)) {
-                            if (in == null) continue;
-                            int n;
-                            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                            copied++;
-                        }
-                    }
-                } catch (Exception ex) {
-                    err = String.valueOf(ex.getMessage());
+        File picked = treeToRealDir(tree);
+        if (picked == null || !picked.canRead()) {
+            tell(t("Carpeta no accesible", "Folder not accessible"),
+                    t("Asegúrate de conceder acceso a todos los archivos e inténtalo de nuevo.",
+                            "Make sure All Files Access is granted and try again."));
+            return;
+        }
+        File[] found = new File[3]; // exefs, romfs, dlc
+        scanExtractedDir(picked, 0, found);
+        if (found[0] == null && found[1] == null && found[2] == null) {
+            tell(t("Sin archivos válidos", "No game files found"),
+                    t("Elige la carpeta que contiene exefs (main, sdk), romfs (data000.cpk) o dlc_romfs (data500.cpk).",
+                            "Pick the folder containing exefs (main, sdk), romfs (data000.cpk), or dlc_romfs (data500.cpk)."));
+            return;
+        }
+        File data = dataDir();
+        data.mkdirs();
+        Map<String, String> paths = new LinkedHashMap<>();
+        File cfg = new File(data, "paths.txt");
+        if (cfg.canRead()) {
+            try (BufferedReader br = new BufferedReader(new FileReader(cfg))) {
+                for (String line; (line = br.readLine()) != null; ) {
+                    int eq = line.indexOf('=');
+                    if (eq > 0) paths.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
                 }
-                final int c = copied, s = skipped;
-                final String eMsg = err;
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        dlg.dismiss();
-                        refresh();
-                        if (eMsg != null) {
-                            tell(t("Error al importar", "Import error"), eMsg);
-                        } else if (c == 0 && s == 0) {
-                            tell(t("Sin archivos válidos", "No game files found"),
-                                    t("Elige la carpeta que contiene exefs, romfs o dlc_romfs (o data500.cpk).",
-                                            "Pick the folder containing exefs, romfs, or dlc_romfs (or data500.cpk)."));
-                        } else {
-                            tell(t("Importación completa", "Import complete"),
-                                    Lang.f("Copiados: %d archivos, ya existentes: %d.",
-                                            "Copied: %d files, already present: %d.", c, s));
-                        }
-                    }
-                });
+            } catch (Exception ignored) {
             }
-        }).start();
+        }
+        if (found[0] != null) paths.put("exefs", found[0].getAbsolutePath());
+        if (found[1] != null) paths.put("romfs", found[1].getAbsolutePath());
+        if (found[2] != null) paths.put("dlc", found[2].getAbsolutePath());
+        try (FileWriter fw = new FileWriter(cfg)) {
+            for (Map.Entry<String, String> e : paths.entrySet()) {
+                fw.write(e.getKey() + "=" + e.getValue() + "\n");
+            }
+        } catch (Exception e) {
+            tell(t("Error", "Error"), String.valueOf(e.getMessage()));
+            return;
+        }
+        refresh();
+        File exefsDir = customDir("exefs", "exefs");
+        File romfsDir = customDir("romfs", "extract/romfs");
+        File cpk = new File(romfsDir, "data000.cpk");
+        File mainFile = new File(exefsDir, "main");
+        File spirvTsv = new File(data, "spirv/results.tsv");
+        if (!spirvTsv.canRead() && cpk.canRead() && mainFile.canRead()) {
+            Intent i = new Intent(this, ImportActivity.class);
+            i.putExtra(ImportActivity.EXTRA_CPK, cpk.getAbsolutePath());
+            i.putExtra(ImportActivity.EXTRA_MAIN, mainFile.getAbsolutePath());
+            startActivityForResult(i, PREPARE);
+            return;
+        }
+        StringBuilder msg = new StringBuilder();
+        if (found[0] != null) msg.append("exefs: ").append(found[0].getAbsolutePath()).append('\n');
+        if (found[1] != null) msg.append("romfs: ").append(found[1].getAbsolutePath()).append('\n');
+        if (found[2] != null) msg.append("dlc: ").append(found[2].getAbsolutePath()).append('\n');
+        tell(t("Carpeta vinculada (sin copiar)", "Folder linked (zero-copy)"), msg.toString().trim());
     }
 
     void askAccess() {
