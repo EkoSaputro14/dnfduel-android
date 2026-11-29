@@ -627,7 +627,7 @@ void end_and_wait(VkSemaphore wait, VkSemaphore signal) {
     // 2 s at most: a frame's work takes milliseconds; longer is a shader that does not end.
     if (queued) {
 #ifdef __ANDROID__
-        constexpr uint64_t kSubmitWaitNs = 15'000'000'000ull;
+        constexpr uint64_t kSubmitWaitNs = UINT64_MAX;
 #else
         constexpr uint64_t kSubmitWaitNs = 2'000'000'000ull;
 #endif

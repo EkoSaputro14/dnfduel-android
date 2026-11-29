@@ -70,7 +70,7 @@ inline uint64_t fence_timeout_ns() {
             if (s > 0) return uint64_t(s) * 1'000'000'000ull;
         }
 #ifdef __ANDROID__
-        return 15'000'000'000ull;  // Adreno mid-range GPUs can take >2s on heavy scene/shader transitions
+        return UINT64_MAX;  // Match mhrise-recomp: avoid false VK_TIMEOUT kills on Turnip/Adreno
 #else
         return 2'000'000'000ull;
 #endif
