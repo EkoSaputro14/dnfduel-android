@@ -62,7 +62,7 @@ std::recursive_mutex& gpu_lock();  // nvn_vk.cpp
 namespace {
 
 constexpr uint32_t kMaxSlots = 8;
-constexpr uint32_t kMaxParts = 8;  // command buffers per submit: chunks, the split, the last part
+constexpr uint32_t kMaxParts = kMaxFrameParts;  // command buffers per submit: chunks, the split, the last part
 inline uint64_t fence_timeout_ns() {
     static const uint64_t ns = []() -> uint64_t {
         if (const char* e = std::getenv("NX_GPU_TIMEOUT_S")) {
@@ -151,7 +151,7 @@ uint64_t g_staging_count = 0, g_staging_bytes = 0;  // staging_alloc's buffers, 
 // lies before g_tail belongs to retired submits; g_begin is where the submit being recorded started.
 VkBuffer g_ring = VK_NULL_HANDLE;
 uint8_t* g_ring_ptr = nullptr;
-uint64_t g_ring_size = 0, g_head = 0, g_tail = 0, g_begin = 0;
+uint64_t g_ring_size = 0, g_head = 0, g_tail = 0, g_begin = 0, g_part_head = 0;
 VkBuffer g_spill_buf = VK_NULL_HANDLE;
 uint8_t* g_spill_ptr = nullptr;
 uint64_t g_spill_size = 0, g_spill_used = 0, g_spill_total = 0;
@@ -425,6 +425,7 @@ VkCommandBuffer next_part(Slot& s) {
     if (s.ok) gpu_busy_part_begin(uint32_t(&s - g_slots), s.part, s.cbs[s.part]);
     if (!s.ok) log("nvn/vk: a part of a submit could not begin: it is lost");
     g_chunk_from = UINT64_MAX;
+    g_part_head = g_head;
     return s.cbs[s.part];
 }
 
@@ -515,7 +516,7 @@ VkCommandBuffer frame_begin(bool replay) {
     if (g_slot_pools && s.pool_used) p_vkResetCommandPool(vk_device(), s.pool, 0);  // none of its parts is in flight
     s.pool_used = true;
     g_next = (g_next + 1) % g_slot_count;
-    g_begin = g_head;
+    g_begin = g_part_head = g_head;
     g_spill_buf = VK_NULL_HANDLE, g_spill_ptr = nullptr, g_spill_size = g_spill_used = g_spill_total = 0;
     s.replay = replay, s.part = s.queued = s.waited = 0, s.split_part = -1, s.ok = true;
     s.begin_ns = plat::monotonic_ns();
@@ -562,14 +563,19 @@ VkCommandBuffer frame_split(VkCommandBuffer cb) {
 VkCommandBuffer frame_chunk(VkCommandBuffer cb, uint64_t draws, bool pass_open) {
     Slot* s = g_current;
     // Two parts are kept for the split and the last one.
-    if (!g_chunking || !s || cb != s->cbs[s->part] || s->part + 2 >= kMaxParts) return cb;
-    if (g_chunk_from == UINT64_MAX) g_chunk_from = draws;
-    uint64_t since = draws - g_chunk_from;
-    // A pass is cut after twice the parts' draws. On a tiler a cut pass is stored and loaded again (P5R's 3D passes,
-    // 250+ draws, on the Adreno 610: 65 ms of GPU per frame against 62), but the earlier start wins: 13.6 fps against
-    // 13.0 cutting only between passes, 11.7 without parts. NX_CHUNK_IN_PASS=0: never inside a pass.
-    static const bool in_pass = !std::getenv("NX_CHUNK_IN_PASS") || env_int("NX_CHUNK_IN_PASS") > 0;
-    if (since < g_chunk_draws || (pass_open && (!in_pass || since < 2 * g_chunk_draws))) return cb;
+    if (!s || cb != s->cbs[s->part] || s->part + 2 >= kMaxParts) return cb;
+    const uint64_t part_ring = g_head - g_part_head;
+    const bool ring_pressure = g_ring_size && part_ring >= (pass_open ? g_ring_size / 2 : g_ring_size / 3);
+    if (!ring_pressure) {
+        if (!g_chunking) return cb;
+        if (g_chunk_from == UINT64_MAX) g_chunk_from = draws;
+        uint64_t since = draws - g_chunk_from;
+        // A pass is cut after twice the parts' draws. On a tiler a cut pass is stored and loaded again (P5R's 3D passes,
+        // 250+ draws, on the Adreno 610: 65 ms of GPU per frame against 62), but the earlier start wins: 13.6 fps against
+        // 13.0 cutting only between passes, 11.7 without parts. NX_CHUNK_IN_PASS=0: never inside a pass.
+        static const bool in_pass = !std::getenv("NX_CHUNK_IN_PASS") || env_int("NX_CHUNK_IN_PASS") > 0;
+        if (since < g_chunk_draws || (pass_open && (!in_pass || since < 2 * g_chunk_draws))) return cb;
+    }
     g_stats.chunks++;
     return next_part(*s);
 }
@@ -795,6 +801,11 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
                 VkFence fences[kMaxParts];
                 wait_fences(fences, queued_fences(*g_current, g_current->part, fences));
                 g_current->waited = g_current->part;
+                if (g_part_head > g_tail && at + size <= g_part_head + g_ring_size) {
+                    g_tail = g_part_head;
+                    replay::dedup_reset();
+                    break;
+                }
             }
             log("nvn/vk: upload buffer full (%llu bytes in this submit)", (unsigned long long)(at + size - g_begin));
             g_tail = at;  // reclaim a full lap when spill allocation is unavailable

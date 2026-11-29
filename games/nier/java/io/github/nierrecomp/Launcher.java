@@ -1202,7 +1202,7 @@ public class Launcher extends Activity {
         final String preset = config.get("GRAPHICS");
         if ("low".equals(preset)) config.put("NX_LOD_BIAS", "1");
         else if ("medium".equals(preset)) config.put("NX_LOD_BIAS", "0.5");
-        if (!config.containsKey("NX_SUBMIT_CHUNK_DRAWS")) config.put("NX_SUBMIT_CHUNK_DRAWS", "0");
+        if (!config.containsKey("NX_SUBMIT_CHUNK_DRAWS")) config.put("NX_SUBMIT_CHUNK_DRAWS", "150");
         if (!config.containsKey("NX_GPU_INDIRECT")) config.put("NX_GPU_INDIRECT", "0");
         if (!config.containsKey("NX_FSR")) config.put("NX_FSR", "0");
         if (!config.containsKey("NX_PIPELINED")) config.put("NX_PIPELINED", "3");

@@ -24,7 +24,7 @@ using namespace nx::vk;
 
 namespace {
 
-constexpr uint32_t kSlots = 8, kParts = 8;
+constexpr uint32_t kSlots = 8, kParts = kMaxFrameParts;
 VkQueryPool g_pools[kSlots] = {};
 double g_period_ns = 1.0;
 double g_busy_ns = 0, g_span_ns = 0, g_present_ns = 0;  // present: the parts of submits that replay nothing
