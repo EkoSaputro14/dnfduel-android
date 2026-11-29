@@ -2,6 +2,7 @@ package io.github.nierrecomp;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.ProgressDialog;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.DialogInterface;
@@ -20,6 +21,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.view.Gravity;
@@ -106,7 +108,7 @@ public class Launcher extends Activity {
     Button play;
     TextView driverName;
     static final int PICK_ZIP = 1, PICK_FOLDER = 2, PICK_ICON = 3, PICK_MOD = 4, PICK_DRIVER = 5, PICK_BASE = 6, PICK_UPDATE = 7,
-            PICK_KEYS = 8, PREPARE = 9;
+            PICK_KEYS = 8, PREPARE = 9, PICK_EXTRACTED = 10;
 
     String t(String spanish, String english) { return Lang.t(spanish, english); }
 
@@ -508,6 +510,19 @@ public class Launcher extends Activity {
                 manageMods();
             }
         });
+
+        // Import already-extracted folders (exefs, romfs, dlc_romfs) from internal storage or microSD card
+        addRow(root, t("Archivos extraídos / DLC", "Extracted files / DLC"), t("Elegir carpeta", "Pick folder"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (!hasAccess()) {
+                            askAccess();
+                            return;
+                        }
+                        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_EXTRACTED);
+                    }
+                });
 
         // GPU driver (libadrenotools / Turnip)
         LinearLayout drvRow = new LinearLayout(this);
@@ -999,6 +1014,147 @@ public class Launcher extends Activity {
         else if (request == PICK_ICON) onIconPicked(data.getData());
         else if (request == PICK_MOD) installMod(data.getData());
         else if (request == PICK_ZIP || request == PICK_FOLDER) importSaves(request, data.getData());
+        else if (request == PICK_EXTRACTED) importExtractedFolder(data.getData());
+    }
+
+    static void walkExtractedTree(android.content.ContentResolver cr, Uri tree, String docId, String path,
+                                  Map<String, Uri> files, Map<String, Long> sizes) {
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+        String[] cols = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE};
+        try (Cursor c = cr.query(children, cols, null, null, null)) {
+            if (c == null) return;
+            while (c.moveToNext()) {
+                String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                long sz = c.isNull(3) ? -1L : c.getLong(3);
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    walkExtractedTree(cr, tree, id, path + name + "/", files, sizes);
+                } else {
+                    String full = path + name;
+                    files.put(full, DocumentsContract.buildDocumentUriUsingTree(tree, id));
+                    sizes.put(full, sz);
+                }
+            }
+        }
+    }
+
+    static File extractedTarget(File dataRoot, String relPath) {
+        String lower = relPath.toLowerCase(Locale.ROOT);
+        int idx;
+        if ((idx = lower.indexOf("/dlc_romfs/")) >= 0) {
+            return new File(dataRoot, "dlc_romfs/" + relPath.substring(idx + "/dlc_romfs/".length()));
+        }
+        if (lower.startsWith("dlc_romfs/")) {
+            return new File(dataRoot, "dlc_romfs/" + relPath.substring("dlc_romfs/".length()));
+        }
+        if ((idx = lower.indexOf("/aoc/")) >= 0) {
+            return new File(dataRoot, "dlc_romfs/" + relPath.substring(idx + "/aoc/".length()));
+        }
+        if (lower.startsWith("aoc/")) {
+            return new File(dataRoot, "dlc_romfs/" + relPath.substring("aoc/".length()));
+        }
+        if ((idx = lower.indexOf("/exefs/")) >= 0) {
+            return new File(dataRoot, "exefs/" + relPath.substring(idx + "/exefs/".length()));
+        }
+        if (lower.startsWith("exefs/")) {
+            return new File(dataRoot, "exefs/" + relPath.substring("exefs/".length()));
+        }
+        if ((idx = lower.indexOf("/romfs/")) >= 0) {
+            return new File(dataRoot, "extract/romfs/" + relPath.substring(idx + "/romfs/".length()));
+        }
+        if (lower.startsWith("romfs/")) {
+            return new File(dataRoot, "extract/romfs/" + relPath.substring("romfs/".length()));
+        }
+        String base = relPath.contains("/") ? relPath.substring(relPath.lastIndexOf('/') + 1) : relPath;
+        String baseLower = base.toLowerCase(Locale.ROOT);
+        if (baseLower.equals("main") || baseLower.equals("main.npdm") || baseLower.equals("sdk")
+                || baseLower.startsWith("subsdk") || baseLower.equals("rtld")) {
+            return new File(dataRoot, "exefs/" + base);
+        }
+        if (baseLower.matches("data5[0-9]{2}\\.cpk")) {
+            return new File(dataRoot, "dlc_romfs/" + base);
+        }
+        if (baseLower.matches("data[0-9]{3}\\.cpk") || lower.contains("/sound/") || lower.startsWith("sound/")
+                || lower.contains("/movie/") || lower.startsWith("movie/")
+                || lower.contains("/movie_logo/") || lower.startsWith("movie_logo/")
+                || lower.contains("/enlighten/") || lower.startsWith("enlighten/")) {
+            return new File(dataRoot, "extract/romfs/" + relPath);
+        }
+        return null;
+    }
+
+    void importExtractedFolder(final Uri tree) {
+        final ProgressDialog dlg = new ProgressDialog(this);
+        dlg.setTitle(t("Importando archivos", "Importing files"));
+        dlg.setMessage(t("Escaneando carpeta…", "Scanning folder…"));
+        dlg.setCancelable(false);
+        dlg.show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int copied = 0, skipped = 0;
+                String err = null;
+                try {
+                    android.content.ContentResolver cr = getContentResolver();
+                    String rootId = DocumentsContract.getTreeDocumentId(tree);
+                    Map<String, Uri> files = new LinkedHashMap<>();
+                    Map<String, Long> sizes = new LinkedHashMap<>();
+                    walkExtractedTree(cr, tree, rootId, "", files, sizes);
+                    File data = dataDir();
+                    data.mkdirs();
+                    byte[] buf = new byte[1 << 20];
+                    int total = files.size(), cur = 0;
+                    for (Map.Entry<String, Uri> e : files.entrySet()) {
+                        cur++;
+                        File dst = extractedTarget(data, e.getKey());
+                        if (dst == null) continue;
+                        long expected = sizes.containsKey(e.getKey()) ? sizes.get(e.getKey()) : -1L;
+                        if (dst.exists() && expected >= 0 && dst.length() == expected) {
+                            skipped++;
+                            continue;
+                        }
+                        final int idx = cur, tot = total;
+                        final String name = dst.getName();
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                dlg.setMessage(name + " (" + idx + "/" + tot + ")");
+                            }
+                        });
+                        if (dst.getParentFile() != null) dst.getParentFile().mkdirs();
+                        try (InputStream in = cr.openInputStream(e.getValue());
+                             OutputStream out = new FileOutputStream(dst)) {
+                            if (in == null) continue;
+                            int n;
+                            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                            copied++;
+                        }
+                    }
+                } catch (Exception ex) {
+                    err = String.valueOf(ex.getMessage());
+                }
+                final int c = copied, s = skipped;
+                final String eMsg = err;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        dlg.dismiss();
+                        refresh();
+                        if (eMsg != null) {
+                            tell(t("Error al importar", "Import error"), eMsg);
+                        } else if (c == 0 && s == 0) {
+                            tell(t("Sin archivos válidos", "No game files found"),
+                                    t("Elige la carpeta que contiene exefs, romfs o dlc_romfs (o data500.cpk).",
+                                            "Pick the folder containing exefs, romfs, or dlc_romfs (or data500.cpk)."));
+                        } else {
+                            tell(t("Importación completa", "Import complete"),
+                                    Lang.f("Copiados: %d archivos, ya existentes: %d.",
+                                            "Copied: %d files, already present: %d.", c, s));
+                        }
+                    }
+                });
+            }
+        }).start();
     }
 
     void askAccess() {

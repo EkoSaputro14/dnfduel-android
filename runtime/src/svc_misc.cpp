@@ -2,11 +2,15 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include "ipc.h"
+#include "platform.h"
 #include <nx/cpu.h>
 #include <nx/runtime.h>
 
 namespace nx {
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -51,9 +55,25 @@ ServiceRegistrar r_apm("apm", [] {
 
 ServiceRegistrar r_aoc("aoc:u", [] {
     return make("aoc:u", [](Service& s) {
-        s.cmds[2] = [](IpcCtx& c) { c.push<uint32_t>(0); return 0u; };  // CountAddOnContent (old)
-        s.cmds[3] = [](IpcCtx& c) { c.push<uint32_t>(0); return 0u; };  // ListAddOnContent (old)
-        s.cmds[7] = [](IpcCtx& c) { c.push<uint32_t>(0); return 0u; };
+        auto has_dlc = []() -> uint32_t {
+            std::error_code ec;
+            fs::path dlc = fs::path(plat::data_root()) / "dlc_romfs";
+            if (fs::is_directory(dlc, ec))
+                for (const auto& e : fs::directory_iterator(dlc, ec)) {
+                    (void)e;
+                    return 1u;
+                }
+            return 0u;
+        };
+        s.cmds[2] = [has_dlc](IpcCtx& c) { c.push<uint32_t>(has_dlc()); return 0u; };  // CountAddOnContent (old)
+        s.cmds[3] = [has_dlc](IpcCtx& c) {                                             // ListAddOnContent (old)
+            uint32_t n = has_dlc();
+            auto out = c.out_buf(0);
+            if (n && out.addr && out.size >= 4) st<uint32_t>(out.addr, 1u);
+            c.push<uint32_t>(n);
+            return 0u;
+        };
+        s.cmds[7] = [has_dlc](IpcCtx& c) { c.push<uint32_t>(has_dlc()); return 0u; };
         s.cmds[8] = [](IpcCtx& c) {                                       // GetAddOnContentListChangedEvent
             auto e = std::make_shared<KEvent>();
             e->state = std::make_shared<EventState>();

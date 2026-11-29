@@ -301,6 +301,64 @@ void QueryMountRomCacheSize(CPU& c) {
     c.x[0] = kOk;
 }
 
+static fs::path dlc_dir_for(int index) {
+    std::error_code ec;
+    fs::path numbered = data_root() / "aoc" / std::to_string(index);
+    if (fs::is_directory(numbered, ec)) return numbered;
+    return data_root() / "dlc_romfs";
+}
+
+static std::vector<int> aoc_indices() {
+    std::vector<int> out;
+    std::error_code ec;
+    fs::path aoc = data_root() / "aoc";
+    if (fs::is_directory(aoc, ec)) {
+        for (const auto& e : fs::directory_iterator(aoc, ec)) {
+            if (!e.is_directory(ec)) continue;
+            char* end = nullptr;
+            std::string n = e.path().filename().string();
+            long v = std::strtol(n.c_str(), &end, 10);
+            if (end != n.c_str() && *end == '\0' && v > 0 && v < 4096) out.push_back(int(v));
+        }
+    }
+    fs::path dlc = data_root() / "dlc_romfs";
+    if (out.empty() && fs::is_directory(dlc, ec)) {
+        for (const auto& e : fs::directory_iterator(dlc, ec)) {
+            (void)e;
+            out.push_back(1);
+            break;
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+void QueryMountAddOnContentCacheSize(CPU& c) {
+    st<uint64_t>(c.x[0], 0x1000);
+    c.x[0] = kOk;
+}
+
+void MountAddOnContent(CPU& c) {
+    std::lock_guard lk(g_fs);
+    std::string name = cstr(c.x[0]);
+    int index = int(c.x[1]);
+    fs::path target = dlc_dir_for(index);
+    mount(name, target);
+    log("fs: mounted %s: (aoc %d) -> %s", name.c_str(), index, target.string().c_str());
+    c.x[0] = kOk;
+}
+
+void CountAddOnContent(CPU& c) { c.x[0] = uint64_t(aoc_indices().size()); }
+
+void ListAddOnContent(CPU& c) {
+    auto all = aoc_indices();
+    uint64_t out = c.x[0];
+    int offset = int(c.x[1]), count = int(c.x[2]), written = 0;
+    for (int k = offset; out && k >= 0 && k < int(all.size()) && written < count; k++, written++)
+        st<int32_t>(out + uint64_t(written) * 4, all[k]);
+    c.x[0] = uint64_t(written);
+}
+
 void MountRom(CPU& c) {
     std::lock_guard lk(g_fs);
     std::string name = cstr(c.x[0]);
@@ -758,6 +816,12 @@ void DeleteDirectoryRecursively(CPU& c) {
 
 NX_HLE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", QueryMountRomCacheSize);
 NX_HLE("_ZN2nn2fs8MountRomEPKcPvm", MountRom);
+NX_HLE("_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi", QueryMountAddOnContentCacheSize);
+NX_HLE("_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmNS_3aoc15AddOnContentIndexE", QueryMountAddOnContentCacheSize);
+NX_HLE("_ZN2nn2fs17MountAddOnContentEPKciPvm", MountAddOnContent);
+NX_HLE("_ZN2nn2fs17MountAddOnContentEPKcNS_3aoc15AddOnContentIndexEPvm", MountAddOnContent);
+NX_HLE("_ZN2nn3aoc17CountAddOnContentEv", CountAddOnContent);
+NX_HLE("_ZN2nn3aoc16ListAddOnContentEPiii", ListAddOnContent);
 NX_HLE("_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE", EnsureSaveData);
 NX_HLE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", MountSaveData);
 NX_HLE("_ZN2nn2fs7UnmountEPKc", Unmount);
