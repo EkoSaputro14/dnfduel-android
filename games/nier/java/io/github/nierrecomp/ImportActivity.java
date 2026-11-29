@@ -94,52 +94,34 @@ public class ImportActivity extends Activity {
     void start() {
         final String cpkPath = getIntent().getStringExtra(EXTRA_CPK);
         final String mainPath = getIntent().getStringExtra(EXTRA_MAIN);
+        final boolean shadersOnly = cpkPath != null && mainPath != null;
+        final Uri base = shadersOnly ? null : Uri.parse(getIntent().getStringExtra(EXTRA_BASE));
+        final Uri update = shadersOnly ? null : Uri.parse(getIntent().getStringExtra(EXTRA_UPDATE));
+        final String baseName = shadersOnly ? null : getIntent().getStringExtra(EXTRA_BASE_NAME);
+        final String updateName = shadersOnly ? null : getIntent().getStringExtra(EXTRA_UPDATE_NAME);
+        final File keys = shadersOnly ? null : Launcher.keysFile(this, "prod.keys");
+        final File titleKeys = shadersOnly ? null : Launcher.keysFile(this, "title.keys");
         final File data = Launcher.dataDir(), work = new File(getCacheDir(), "import");
         running = true;
-        if (cpkPath != null && mainPath != null) {
-            status.setText(t("Traduciendo shaders…", "Translating shaders…"));
-            new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    int rc;
-                    String error = "";
-                    try {
-                        int jobs = Math.max(2, Runtime.getRuntime().availableProcessors());
-                        data.mkdirs();
-                        rc = Importer.runShaders(cpkPath, mainPath, data.getPath(), work.getPath(), jobs);
-                        if (rc != 0) error = Importer.error();
-                    } catch (Exception e) {
-                        rc = 1;
-                        error = String.valueOf(e.getMessage());
-                    }
-                    final int result = rc;
-                    final String message = error;
-                    ui.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            done(result, message);
-                        }
-                    });
-                }
-            }).start();
-            poll();
-            return;
-        }
-        final Uri base = Uri.parse(getIntent().getStringExtra(EXTRA_BASE)), update = Uri.parse(getIntent().getStringExtra(EXTRA_UPDATE));
-        final String baseName = getIntent().getStringExtra(EXTRA_BASE_NAME), updateName = getIntent().getStringExtra(EXTRA_UPDATE_NAME);
-        final File keys = Launcher.keysFile(this, "prod.keys"), titleKeys = Launcher.keysFile(this, "title.keys");
-        status.setText(t("Abriendo el juego…", "Opening the game…"));
+        status.setText(shadersOnly ? t("Traduciendo shaders…", "Translating shaders…")
+                : t("Abriendo el juego…", "Opening the game…"));
         new Thread(new Runnable() {
             @Override
             public void run() {
                 int rc;
                 String error = "";
-                try (ParcelFileDescriptor b = getContentResolver().openFileDescriptor(base, "r");
-                     ParcelFileDescriptor u = getContentResolver().openFileDescriptor(update, "r")) {
+                try {
                     int jobs = Math.max(2, Runtime.getRuntime().availableProcessors());
                     data.mkdirs();
-                    rc = Importer.run(b.getFd(), baseName, u.getFd(), updateName, keys.getPath(),
-                            titleKeys.exists() ? titleKeys.getPath() : "", data.getPath(), work.getPath(), jobs);
+                    if (shadersOnly) {
+                        rc = Importer.runShaders(cpkPath, mainPath, data.getPath(), work.getPath(), jobs);
+                    } else {
+                        try (ParcelFileDescriptor b = getContentResolver().openFileDescriptor(base, "r");
+                             ParcelFileDescriptor u = getContentResolver().openFileDescriptor(update, "r")) {
+                            rc = Importer.run(b.getFd(), baseName, u.getFd(), updateName, keys.getPath(),
+                                    titleKeys.exists() ? titleKeys.getPath() : "", data.getPath(), work.getPath(), jobs);
+                        }
+                    }
                     if (rc != 0) error = Importer.error();
                 } catch (Exception e) {
                     rc = 1;
