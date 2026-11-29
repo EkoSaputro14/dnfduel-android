@@ -202,7 +202,13 @@ uint64_t g_reuse_clock = 0, g_reused = 0;
 void wait_fences(const VkFence* fences, uint32_t n) {
     if (!n) return;
     uint64_t t0 = plat::monotonic_ns();
-    VkResult r = p_vkWaitForFences(vk_device(), n, fences, VK_TRUE, fence_timeout_ns());
+    VkResult r = VK_TIMEOUT;
+    const uint64_t max_wait = fence_timeout_ns();
+    while (r == VK_TIMEOUT) {
+        r = p_vkWaitForFences(vk_device(), n, fences, VK_TRUE, 1'000'000'000ull);
+        if (r == VK_TIMEOUT && max_wait != UINT64_MAX && plat::monotonic_ns() - t0 >= max_wait) break;
+        if (r == VK_TIMEOUT && plat::monotonic_ns() - t0 >= 30'000'000'000ull) break;
+    }
     if (r == VK_TIMEOUT) gpu_hung("a submit did not finish before timeout");
     if (r == VK_ERROR_DEVICE_LOST) gpu_hung("vkWaitForFences");
     if (r != VK_SUCCESS) log("nvn/vk: vkWaitForFences failed (%d)", int(r));

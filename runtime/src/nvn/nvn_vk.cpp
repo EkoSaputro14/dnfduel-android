@@ -627,11 +627,15 @@ void end_and_wait(VkSemaphore wait, VkSemaphore signal) {
     // 2 s at most: a frame's work takes milliseconds; longer is a shader that does not end.
     if (queued) {
 #ifdef __ANDROID__
-        constexpr uint64_t kSubmitWaitNs = UINT64_MAX;
+        constexpr uint64_t kSubmitWaitNs = 30'000'000'000ull;
 #else
         constexpr uint64_t kSubmitWaitNs = 2'000'000'000ull;
 #endif
-        VkResult w = p_vkWaitForFences(g_device, 1, &g_fence, VK_TRUE, kSubmitWaitNs);
+        VkResult w = VK_TIMEOUT;
+        while (w == VK_TIMEOUT) {
+            w = p_vkWaitForFences(g_device, 1, &g_fence, VK_TRUE, 1'000'000'000ull);
+            if (w == VK_TIMEOUT && plat::monotonic_ns() - t1 >= kSubmitWaitNs) break;
+        }
         if (w == VK_TIMEOUT) gpu_hung("a submit did not finish before timeout");
         check(w, "vkWaitForFences");
         gpu_busy_retired(0, 1, g_cb_replay, g_cb_replay ? t0 - g_cb_begin_ns : 0);
