@@ -64,7 +64,7 @@ namespace {
 constexpr uint32_t kMaxSlots = 8;
 constexpr uint32_t kMaxParts = 8;  // command buffers per submit: chunks, the split, the last part
 inline uint64_t fence_timeout_ns() {
-    static const uint64_t ns = [] {
+    static const uint64_t ns = []() -> uint64_t {
         if (const char* e = std::getenv("NX_GPU_TIMEOUT_S")) {
             long s = std::strtol(e, nullptr, 10);
             if (s > 0) return uint64_t(s) * 1'000'000'000ull;
