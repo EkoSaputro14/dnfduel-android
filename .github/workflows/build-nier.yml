@@ -25,10 +25,13 @@ jobs:
             "build-tools;35.0.0" \
             "platforms;android-35"
 
-      - name: Fetch Vulkan Headers
+      - name: Fetch Vulkan Headers and libopus 1.5.2
         run: |
           git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/vulkan-headers
           ln -s /tmp/vulkan-headers/include /tmp/vulkan-headers/Include
+          mkdir -p private/third_party
+          curl -sSL https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz | tar -xz -C private/third_party
+          ls -la private/third_party/opus-1.5.2/CMakeLists.txt
 
       - name: Configure and Build Native Libraries
         env:
