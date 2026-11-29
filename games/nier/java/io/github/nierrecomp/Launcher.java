@@ -363,7 +363,7 @@ public class Launcher extends Activity {
         options.add(new Option("NX_DISABLE_BLOOM", "Bloom (experimental)", "Bloom (experimental)",
                 new String[] {"0", "1"},
                 new String[] {"Activado (normal)", "Desactivado"},
-                new String[] {"On (normal)", "Off"}, 0));
+                new String[] {"On (normal)", "Off"}, 1));
         options.add(new Option("NX_SHOW_FPS", "Contador de FPS", "FPS counter", new String[] {"0", "1"},
                 new String[] {"Desactivado", "Activado"}, new String[] {"Off", "On"}, 0));
         options.add(new Option("NX_TOUCH_SHOW", "Controles táctiles", "On-screen controls", new String[] {"1", "0"},
@@ -393,7 +393,7 @@ public class Launcher extends Activity {
         options.add(new Option("NX_UPLOAD_RING_MB", "Buffer de carga GPU (Streaming)", "GPU upload buffer (Streaming)",
                 new String[] {"64", "96", "128"},
                 new String[] {"64 MB (Dispositivos 4-6 GB)", "96 MB (Recomendado)", "128 MB (Mapas grandes / 8 GB+ RAM)"},
-                new String[] {"64 MB (4-6 GB devices)", "96 MB (Recommended)", "128 MB (Large maps / 8 GB+ RAM)"}, 1));
+                new String[] {"64 MB (4-6 GB devices)", "96 MB (Recommended)", "128 MB (Large maps / 8 GB+ RAM)"}, 0));
         build();
     }
 
@@ -1202,6 +1202,11 @@ public class Launcher extends Activity {
         final String preset = config.get("GRAPHICS");
         if ("low".equals(preset)) config.put("NX_LOD_BIAS", "1");
         else if ("medium".equals(preset)) config.put("NX_LOD_BIAS", "0.5");
+        if (!config.containsKey("NX_SUBMIT_CHUNK_DRAWS")) config.put("NX_SUBMIT_CHUNK_DRAWS", "0");
+        if (!config.containsKey("NX_GPU_INDIRECT")) config.put("NX_GPU_INDIRECT", "0");
+        if (!config.containsKey("NX_FSR")) config.put("NX_FSR", "0");
+        if (!config.containsKey("NX_PIPELINED")) config.put("NX_PIPELINED", "3");
+        if (!config.containsKey("NX_GPU_TIME_FEED")) config.put("NX_GPU_TIME_FEED", "1");
         writeConfig(new File(dataDir(), "config.txt"), config);
     }
 

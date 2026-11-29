@@ -154,7 +154,7 @@ uint8_t* g_ring_ptr = nullptr;
 uint64_t g_ring_size = 0, g_head = 0, g_tail = 0, g_begin = 0;
 VkBuffer g_spill_buf = VK_NULL_HANDLE;
 uint8_t* g_spill_ptr = nullptr;
-uint64_t g_spill_size = 0, g_spill_used = 0;
+uint64_t g_spill_size = 0, g_spill_used = 0, g_spill_total = 0;
 
 // Images of destroyed textures, with the serial of the last submit that may still use them.
 std::mutex g_grave_lock;
@@ -516,7 +516,7 @@ VkCommandBuffer frame_begin(bool replay) {
     s.pool_used = true;
     g_next = (g_next + 1) % g_slot_count;
     g_begin = g_head;
-    g_spill_buf = VK_NULL_HANDLE, g_spill_ptr = nullptr, g_spill_size = g_spill_used = 0;
+    g_spill_buf = VK_NULL_HANDLE, g_spill_ptr = nullptr, g_spill_size = g_spill_used = g_spill_total = 0;
     s.replay = replay, s.part = s.queued = s.waited = 0, s.split_part = -1, s.ok = true;
     s.begin_ns = plat::monotonic_ns();
     g_plan_dispatches = g_seen_dispatches = 0;
@@ -718,15 +718,14 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
             g_spill_used = sat + sz;
             return {g_spill_buf, sat, g_spill_ptr + sat};
         }
+        uint64_t cap = std::max<uint64_t>((sz + al + 0xFFFFFull) & ~0xFFFFFull, 16ull << 20);
 #if defined(__ANDROID__)
-        // If this submit has already spilled >= 48 MB, avoid runaway VkDeviceMemory allocations
-        // that trigger Android's Low Memory Killer (LMK) or GPU driver out-of-memory.
+        // Cap total spill allocations per submit so area-load bursts cannot OOM the GPU/system.
         static const uint64_t kMaxSpillBytes = 48ull << 20;
-        if (g_spill_size && (g_head - g_begin) > (frame_ring_size() + kMaxSpillBytes)) {
+        if (g_spill_total + cap > kMaxSpillBytes) {
             return {};
         }
 #endif
-        uint64_t cap = std::max<uint64_t>((sz + al + 0xFFFFFull) & ~0xFFFFFull, 16ull << 20);
         StagingEntry reused{};
         {
             std::lock_guard lk(g_grave_lock);
@@ -747,6 +746,7 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
         }
         if (reused.ptr) {
             g_spill_buf = reused.buffer, g_spill_ptr = reused.ptr, g_spill_size = reused.cap, g_spill_used = sz;
+            g_spill_total += reused.cap;
             log("nvn/vk: upload ring full (%llu MB in this submit): reused %llu MB spill buffer",
                 (unsigned long long)((g_head - g_begin) >> 20), (unsigned long long)(reused.cap >> 20));
             return {g_spill_buf, 0, g_spill_ptr};
@@ -777,6 +777,7 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
         }
         g_staging_count++, g_staging_bytes += cap;
         g_spill_buf = buffer, g_spill_ptr = static_cast<uint8_t*>(p), g_spill_size = cap, g_spill_used = sz;
+        g_spill_total += cap;
         log("nvn/vk: upload ring full (%llu MB in this submit): spilled %llu MB",
             (unsigned long long)((g_head - g_begin) >> 20), (unsigned long long)(cap >> 20));
         return {g_spill_buf, 0, g_spill_ptr};
