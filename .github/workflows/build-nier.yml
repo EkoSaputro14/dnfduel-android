@@ -28,6 +28,7 @@ jobs:
       - name: Fetch Vulkan Headers
         run: |
           git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/vulkan-headers
+          ln -s /tmp/vulkan-headers/include /tmp/vulkan-headers/Include
 
       - name: Configure and Build Native Libraries
         env:
