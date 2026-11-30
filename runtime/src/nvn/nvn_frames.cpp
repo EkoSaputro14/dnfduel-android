@@ -387,7 +387,21 @@ bool submit_part(VkCommandBuffer cb, VkFence fence, VkSemaphore wait, VkSemaphor
     p_vkResetFences(vk_device(), 1, &fence);
     VkResult r = p_vkQueueSubmit(vk_queue(), 1, &si, fence);
     g_times.encode_ns += plat::monotonic_ns() - t0;
-    if (r == VK_ERROR_DEVICE_LOST) gpu_hung("vkQueueSubmit");
+    if (r == VK_ERROR_DEVICE_LOST) {
+        size_t staging_n = 0, grave_n = 0;
+        {
+            std::lock_guard lk(g_grave_lock);
+            staging_n = g_staging.size();
+            grave_n = g_grave.size();
+        }
+        log("nvn/vk: submit_part DEVICE_LOST sub=%llu comp=%llu part=%u queued=%#x waited=%u ring=%lluMB tail_gap=%lluMB spill=%lluMB staging=%zu grave=%zu",
+            (unsigned long long)g_submitted, (unsigned long long)g_completed.load(),
+            g_current ? g_current->part : 999u, g_current ? g_current->queued : 0u,
+            g_current ? g_current->waited : 0u, (unsigned long long)((g_head - g_begin) >> 20),
+            (unsigned long long)((g_head - g_tail) >> 20), (unsigned long long)(g_spill_total >> 20),
+            staging_n, grave_n);
+        gpu_hung("vkQueueSubmit");
+    }
     if (r != VK_SUCCESS) log("nvn/vk: vkQueueSubmit failed (%d)", int(r));
     return r == VK_SUCCESS;
 }
@@ -422,7 +436,7 @@ VkCommandBuffer next_part(Slot& s) {
     pass_end_only(s.cbs[s.part], 0);
     gpu_busy_part_end(uint32_t(&s - g_slots), s.part, s.cbs[s.part]);
     if (s.ok && submit_part(s.cbs[s.part], s.fences[s.part], VK_NULL_HANDLE, VK_NULL_HANDLE)) s.queued |= 1u << s.part;
-    const bool heavy_load = g_ring_size && (g_head - g_begin) >= g_ring_size / 2;
+    const bool heavy_load = (g_ring_size && (g_head - g_begin) >= (24ull << 20)) || g_spill_total > 0;
     if (heavy_load && s.queued) {
         VkFence fences[kMaxParts];
         uint32_t nf = 0;
@@ -435,6 +449,7 @@ VkCommandBuffer next_part(Slot& s) {
         g_spill_buf = VK_NULL_HANDLE, g_spill_ptr = nullptr, g_spill_size = g_spill_used = g_spill_total = 0;
         reclaim_staging(g_submitted, s.part + 1);
         replay::dedup_reset();
+        log("nvn/vk: heavy part %u retired cleanly (ring %lluMB)", s.part, (unsigned long long)((g_head - g_begin) >> 20));
     }
     s.part++;
     s.ok = begin_part(s.cbs[s.part]);
@@ -578,12 +593,23 @@ VkCommandBuffer frame_split(VkCommandBuffer cb) {
 
 VkCommandBuffer frame_chunk(VkCommandBuffer cb, uint64_t draws, bool pass_open) {
     Slot* s = g_current;
+    if (!s) return cb;
+    if (cb != s->cbs[s->part]) {
+        static uint64_t mismatch_logs = 0;
+        if (mismatch_logs++ < 8) log("nvn/vk: frame_chunk cb mismatch part=%u draws=%llu", s->part, (unsigned long long)draws);
+        return cb;
+    }
     // Two parts are kept for the split and the last one.
-    if (!s || cb != s->cbs[s->part] || s->part + 2 >= kMaxParts) return cb;
+    if (s->part + 2 >= kMaxParts) {
+        static uint64_t cap_logs = 0;
+        if (cap_logs++ < 8) log("nvn/vk: frame_chunk hit kMaxParts (%u) at ring=%lluMB", s->part, (unsigned long long)((g_head - g_begin) >> 20));
+        return cb;
+    }
     const uint64_t part_ring = g_head - g_part_head;
-    const bool ring_pressure = g_ring_size && part_ring >= (pass_open ? g_ring_size / 2 : g_ring_size / 3);
+    const bool ring_pressure = g_ring_size && part_ring >= (g_ring_size / 3);
     if (!ring_pressure) {
-        if (!g_chunking) return cb;
+        // Reserve parts >= 12 for ring_pressure flushes during giant scene loads.
+        if (!g_chunking || s->part >= 12) return cb;
         if (g_chunk_from == UINT64_MAX) g_chunk_from = draws;
         uint64_t since = draws - g_chunk_from;
         // A pass is cut after twice the parts' draws. On a tiler a cut pass is stored and loaded again (P5R's 3D passes,
@@ -620,7 +646,8 @@ void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> w
                   std::vector<WriteBack> late_write_backs) {
     if (!g_current) return;
     Slot& s = *g_current;
-    g_current = nullptr;
+    const bool heavy_load = (g_ring_size && (g_head - g_begin) >= (24ull << 20)) || g_spill_total > 0;
+    if (heavy_load) wait_done = true;
     if (pipelined() && s.replay) {
         g_stats.submits++;
         if (s.split_part >= 0) g_stats.replay_ns += plat::monotonic_ns() - s.begin_ns;
@@ -628,6 +655,10 @@ void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> w
     s.replay_ns = s.replay ? plat::monotonic_ns() - s.begin_ns : 0;
     if (s.ok) gpu_busy_part_end(uint32_t(&s - g_slots), s.part, s.cbs[s.part]);
     const bool has_last = s.ok && submit_part(s.cbs[s.part], s.fences[s.part], wait, signal);
+    g_current = nullptr;
+    if (heavy_load)
+        log("nvn/vk: heavy submit queued final part=%u ok=%d ring=%lluMB spill=%lluMB", s.part, int(has_last),
+            (unsigned long long)((g_head - g_begin) >> 20), (unsigned long long)(g_spill_total >> 20));
     if (has_last) s.queued |= 1u << s.part;
     if (!s.queued) return;  // nothing ran: no results to copy back, the slot stays free
     s.serial = ++g_submitted;
@@ -734,6 +765,12 @@ void frame_log(uint64_t frames) {
 }
 
 Upload frame_upload_alloc(uint64_t size, uint64_t align) {
+    if (size >= (4ull << 20)) {
+        static uint64_t big_logs = 0;
+        if (big_logs++ < 32)
+            log("nvn/vk: huge upload_alloc %llu bytes (part %u, ring %lluMB)", (unsigned long long)size,
+                g_current ? g_current->part : 999u, (unsigned long long)((g_head - g_begin) >> 20));
+    }
     auto try_spill = [&](uint64_t sz, uint64_t al) -> Upload {
         uint64_t sat = (g_spill_used + al - 1) & ~(al - 1);
         if (g_spill_buf && sat + sz <= g_spill_size) {
