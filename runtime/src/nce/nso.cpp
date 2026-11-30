@@ -12,7 +12,7 @@ namespace {
 
 constexpr int64_t DT_NULL = 0, DT_PLTRELSZ = 2, DT_STRTAB = 5, DT_SYMTAB = 6, DT_RELA = 7, DT_RELASZ = 8,
                   DT_SYMENT = 11, DT_JMPREL = 23, DT_INIT_ARRAY = 25, DT_FINI_ARRAY = 26, DT_INIT_ARRAYSZ = 27,
-                  DT_FINI_ARRAYSZ = 28;
+                  DT_FINI_ARRAYSZ = 28, DT_RELRSZ = 35, DT_RELR = 36;
 
 template <typename T>
 bool rd(const std::vector<uint8_t>& v, uint64_t at, T& out) {
@@ -194,6 +194,26 @@ std::unique_ptr<NsoModule> load_nso_bytes(const std::vector<uint8_t>& raw, const
     };
     if (dyn.count(DT_RELA)) relocs(dyn[DT_RELA], dyn.count(DT_RELASZ) ? dyn[DT_RELASZ] : 0);
     if (dyn.count(DT_JMPREL)) relocs(dyn[DT_JMPREL], dyn.count(DT_PLTRELSZ) ? dyn[DT_PLTRELSZ] : 0);
+    if (dyn.count(DT_RELR)) {
+        const uint64_t start = dyn[DT_RELR], bytes = dyn.count(DT_RELRSZ) ? dyn[DT_RELRSZ] : 0;
+        uint64_t where = 0;
+        auto push_relr = [&](uint64_t off) {
+            int64_t addend = 0;
+            if (rd(m->image, off, addend)) m->relocs.push_back({off, R_AARCH64_RELATIVE, 0, addend});
+        };
+        for (uint64_t a = start; a + 8 <= start + bytes; a += 8) {
+            uint64_t e = 0;
+            if (!rd(m->image, a, e)) break;
+            if ((e & 1) == 0) {
+                push_relr(e);
+                where = e + 8;
+            } else {
+                for (int b = 0; b < 63; b++)
+                    if ((e >> (b + 1)) & 1) push_relr(where + uint64_t(b) * 8);
+                where += 63 * 8;
+            }
+        }
+    }
 
     std::map<uint64_t, const Reloc*> rel_at;
     for (const Reloc& r : m->relocs) rel_at.emplace(r.offset, &r);
