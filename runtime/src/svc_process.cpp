@@ -43,6 +43,7 @@ uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
         case 21: return 0xCD500000;
         case 22: return heap_size() + 0x4000000;
         case 23: return 1;  // IsApplication
+        case 28: return 0;  // IsVirtualAddressMemoryEnabled (false: Android NCE has no VAMM)
         case 0xF0000002: return 0;  // ThreadTickCount
         default:
             log("svcGetInfo: unknown type %u sub %llu", type, (unsigned long long)sub);
