@@ -40,7 +40,25 @@ ServiceRegistrar r_pctl_r("pctl:r", [] { return make("pctl:r", pctl); });
 
 ServiceRegistrar r_lm("lm", [] {
     return make("lm", [](Service& s) {
-        s.cmds[0] = [](IpcCtx& c) { c.push_object(make("ILogger")); return 0u; };  // OpenLogger
+        s.cmds[0] = [](IpcCtx& c) {  // OpenLogger
+            auto logger = make("ILogger");
+            logger->cmds[0] = [](IpcCtx& lc) {  // Log
+                Buffer b = lc.in_buf(0);
+                if (b.addr && b.size > 0 && b.size <= 0x10000) {
+                    const auto* p = reinterpret_cast<const uint8_t*>(b.addr);
+                    std::string text;
+                    for (size_t i = 0; i < b.size; i++) {
+                        uint8_t ch = p[i];
+                        if (ch >= 0x20 && ch < 0x7f) text.push_back(char(ch));
+                        else if (!text.empty() && text.back() != ' ') text.push_back(' ');
+                    }
+                    if (!text.empty()) log("lm: %s", text.c_str());
+                }
+                return 0u;
+            };
+            c.push_object(std::move(logger));
+            return 0u;
+        };
     });
 });
 
