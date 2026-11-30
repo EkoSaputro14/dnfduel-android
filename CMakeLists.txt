@@ -304,6 +304,15 @@ if(ANDROID AND NX_GAME STREQUAL "nier")
     target_link_options(nierimport PRIVATE -Wl,-z,max-page-size=16384)
 endif()
 
+if(ANDROID AND NX_GAME STREQUAL "sakura")
+    add_library(sakuraimport SHARED games/sakura/import/sakura_import_jni.cpp games/sakura/import/sakura_shaders.cpp
+        "${NX_IMPORTER_DIR}/nximport.cpp" "${NX_IMPORTER_DIR}/nxcrypto.cpp")
+    target_include_directories(sakuraimport PRIVATE "${NX_IMPORTER_DIR}" games/sakura/import)
+    target_compile_options(sakuraimport PRIVATE -O2 -fvisibility=hidden -march=armv8-a+crypto)
+    target_link_libraries(sakuraimport PRIVATE log dl)
+    target_link_options(sakuraimport PRIVATE -Wl,-z,max-page-size=16384)
+endif()
+
 # NX_RELEASE: the runtime and the game's glue only (the recompiled game code does not change with it).
 if(NX_RELEASE)
     target_compile_definitions(${NX_GAME} PRIVATE NX_RELEASE)

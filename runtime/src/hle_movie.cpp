@@ -48,9 +48,12 @@ namespace {
 
 struct MediaValue {
     int32_t i = 0;
+    int64_t i64 = 0;
     int32_t rect[4] = {};
     std::string s;
     bool is_rect = false;
+    bool has_i64 = false;
+    bool has_s = false;
 };
 using MediaMap = std::map<std::string, MediaValue>;
 
@@ -76,6 +79,15 @@ bool md_get(uint64_t md, const char* key, int32_t& out) {
 }
 
 void MediaDataCtor(CPU& c) { st<uint64_t>(c.x[0], reinterpret_cast<uint64_t>(new MediaMap)); }
+void MediaDataCpyCtor(CPU& c) {
+    MediaMap* src = media(c.x[1]);
+    st<uint64_t>(c.x[0], reinterpret_cast<uint64_t>(src ? new MediaMap(*src) : new MediaMap));
+}
+void MediaDataAssign(CPU& c) {
+    MediaMap* dst = media(c.x[0]);
+    MediaMap* src = media(c.x[1]);
+    if (dst && src && dst != src) *dst = *src;
+}
 void MediaDataDtor(CPU& c) {
     delete media(c.x[0]);
     st<uint64_t>(c.x[0], 0);
@@ -88,6 +100,22 @@ void MediaDataFindInt32(CPU& c) {
     int32_t v = 0;
     bool found = md_get(c.x[0], reinterpret_cast<const char*>(c.x[1]), v);
     if (found && c.x[2]) st<int32_t>(c.x[2], v);
+    c.x[0] = found;
+}
+// bool FindInt64(const char* key, int64_t* out) const
+void MediaDataFindInt64(CPU& c) {
+    MediaMap* m = media(c.x[0]);
+    auto it = m ? m->find(reinterpret_cast<const char*>(c.x[1])) : MediaMap::iterator{};
+    bool found = m && it != m->end() && it->second.has_i64;
+    if (found && c.x[2]) st<int64_t>(c.x[2], it->second.i64);
+    c.x[0] = found;
+}
+// bool FindString(const char* key, const char** out) const
+void MediaDataFindString(CPU& c) {
+    MediaMap* m = media(c.x[0]);
+    auto it = m ? m->find(reinterpret_cast<const char*>(c.x[1])) : MediaMap::iterator{};
+    bool found = m && it != m->end() && (it->second.has_s || !it->second.s.empty());
+    if (found && c.x[2]) st<uint64_t>(c.x[2], reinterpret_cast<uint64_t>(it->second.s.c_str()));
     c.x[0] = found;
 }
 // bool FindRect(const char* key, int32_t* left, int32_t* top, int32_t* right, int32_t* bottom) const
@@ -118,6 +146,9 @@ void BufferSetRange(CPU& c) {  // (int offset, int size)
 }
 void BufferBase(CPU& c) { c.x[0] = ld<uint64_t>(c.x[0] + kBufBase); }
 void BufferCapacity(CPU& c) { c.x[0] = ld<uint64_t>(c.x[0] + kBufCapacity); }
+void BufferData(CPU& c) { c.x[0] = ld<uint64_t>(c.x[0] + kBufBase); }
+void BufferSize(CPU& c) { c.x[0] = uint64_t(ld<int32_t>(c.x[0] + kBufSize)); }
+void BufferOffset(CPU& c) { c.x[0] = uint64_t(ld<int32_t>(c.x[0] + kBufOffset)); }
 
 // ---- Decoder -----------------------------------------------------------------------------------------------------
 
@@ -904,6 +935,16 @@ void SetThreadPriority(CPU& c) {
 }
 void GetThreadPriority(CPU& c) { c.x[0] = uint32_t(g_priority); }
 
+// ---- Extractor (stub: reports unsupported / 0 tracks so callers skip pre-rendered cutscenes cleanly) -----------
+void ExtractorCtor(CPU& c) { st<uint64_t>(c.x[0], 0); }
+void ExtractorDtor(CPU&) {}
+void ExtractorSetDataSource(CPU& c) { c.x[0] = 1; }  // non-zero status (unsupported)
+void ExtractorGetTrackCount(CPU& c) {
+    if (c.x[1]) st<int32_t>(c.x[1], 0);
+    c.x[0] = 1;
+}
+void ExtractorGetTrackConfiguration(CPU& c) { c.x[0] = 1; }
+
 }  // namespace
 
 NX_HLE("_ZN5movie12SetAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_", SetAllocator);
@@ -912,9 +953,13 @@ NX_HLE("_ZN5movie17SetThreadPriorityEi", SetThreadPriority);
 NX_HLE("_ZN5movie17GetThreadPriorityEv", GetThreadPriority);
 NX_HLE("_ZN5movie33CreateVp9DecoderConfigurationDataEiiiPNS_9MediaDataE", CreateVp9DecoderConfigurationData);
 NX_HLE("_ZN5movie9MediaDataC1Ev", MediaDataCtor);
+NX_HLE("_ZN5movie9MediaDataC1ERKS0_", MediaDataCpyCtor);
+NX_HLE("_ZN5movie9MediaDataaSERKS0_", MediaDataAssign);
 NX_HLE("_ZN5movie9MediaDataD1Ev", MediaDataDtor);
 NX_HLE("_ZN5movie9MediaData5ClearEv", MediaDataClear);
 NX_HLE("_ZNK5movie9MediaData9FindInt32EPKcPi", MediaDataFindInt32);
+NX_HLE("_ZNK5movie9MediaData9FindInt64EPKcPl", MediaDataFindInt64);
+NX_HLE("_ZNK5movie9MediaData10FindStringEPKcPS2_", MediaDataFindString);
 NX_HLE("_ZNK5movie9MediaData8FindRectEPKcPiS3_S3_S3_", MediaDataFindRect);
 NX_HLE("_ZN5movie6BufferC1Ev", BufferCtor);
 NX_HLE("_ZN5movie6BufferD1Ev", BufferDtor);
@@ -922,6 +967,14 @@ NX_HLE("_ZN5movie6Buffer18SetDataAndCapacityEPvm", BufferSetDataAndCapacity);
 NX_HLE("_ZN5movie6Buffer8SetRangeEii", BufferSetRange);
 NX_HLE("_ZNK5movie6Buffer4BaseEv", BufferBase);
 NX_HLE("_ZNK5movie6Buffer8CapacityEv", BufferCapacity);
+NX_HLE("_ZNK5movie6Buffer4DataEv", BufferData);
+NX_HLE("_ZNK5movie6Buffer4SizeEv", BufferSize);
+NX_HLE("_ZNK5movie6Buffer6OffsetEv", BufferOffset);
+NX_HLE("_ZN5movie9ExtractorC1ENS_13ContainerTypeE", ExtractorCtor);
+NX_HLE("_ZN5movie9ExtractorD1Ev", ExtractorDtor);
+NX_HLE("_ZN5movie9Extractor13SetDataSourceEPKc", ExtractorSetDataSource);
+NX_HLE("_ZN5movie9Extractor13GetTrackCountEPi", ExtractorGetTrackCount);
+NX_HLE("_ZN5movie9Extractor21GetTrackConfigurationEiPNS_9MediaDataE", ExtractorGetTrackConfiguration);
 NX_HLE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", DecoderCtor);
 // The vtable's entries (kVtable), in its order: subsdk0's _ZTVN5movie7DecoderE.
 NX_HLE("movie::Decoder::~Decoder", DecoderDtor);
