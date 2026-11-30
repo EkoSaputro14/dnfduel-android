@@ -53,6 +53,18 @@ uint64_t g_real_fopen = 0, g_real_fclose = 0, g_real_fread = 0, g_real_fwrite = 
 uint64_t g_real_open = 0, g_real_close = 0, g_real_read = 0, g_real_write = 0, g_real_lseek = 0,
          g_real_stat = 0, g_real_fstat = 0, g_real_mkdir = 0, g_real_rmdir = 0, g_real_unlink = 0,
          g_real_rename = 0, g_real_opendir = 0, g_real_readdir = 0, g_real_closedir = 0;
+uint64_t g_real_vabort = 0;
+
+void hle_vabort(CPU& c) {
+    const char* expr = reinterpret_cast<const char*>(c.x[0]);
+    const char* func = reinterpret_cast<const char*>(c.x[1]);
+    const char* file = reinterpret_cast<const char*>(c.x[2]);
+    int line = int(c.x[3]);
+    const char* fmt = reinterpret_cast<const char*>(c.x[6]);
+    log("sakura AbortImpl: expr='%s' func='%s' file='%s:%d' fmt='%s'",
+        expr ? expr : "", func ? func : "", file ? file : "", line, fmt ? fmt : "");
+    if (g_real_vabort) call(c, g_real_vabort);
+}
 
 bool is_tagged_file(uint64_t p) { return (p & kFileTagMask) == kFileTagBase; }
 bool is_tagged_dir(uint64_t p) { return (p & kFileTagMask) == kDirTagBase; }
@@ -463,6 +475,7 @@ void game::after_init() {
     g_real_opendir = hook_sdk("opendir", hle_opendir);
     g_real_readdir = hook_sdk("readdir", hle_readdir);
     g_real_closedir = hook_sdk("closedir", hle_closedir);
+    g_real_vabort = hook_sdk("_ZN2nn4diag6detail10VAbortImplEPKcS3_S3_iPKNS_6ResultEPKNS_2os17UserExceptionInfoES3_RSt9__va_list", hle_vabort);
 
     if (const LoadedModule* sdk = module_at(find_symbol("nninitInitializeSdkModule"))) {
         size_t hooked = 0;
