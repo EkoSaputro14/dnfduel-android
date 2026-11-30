@@ -917,9 +917,4 @@ std::string read_game_file(const std::string& relative_to_romfs) {
     return s;
 }
 
-}  // namespace
-
-fs::path resolve_guest_path(const std::string& guest) {
-    std::lock_guard lk(g_fs);
-    return resolve(guest);
-} nx
+}  // namespace nx
