@@ -140,8 +140,6 @@ fs::path resolve(const std::string& guest) {
     return it->second / fs::u8path(rest);
 }
 
-fs::path resolve_guest_path(const std::string& guest) { return resolve(guest); }
-
 void mount(const std::string& name, const fs::path& p) {
     fs::create_directories(p);
     g_mounts[name] = p;
@@ -826,6 +824,11 @@ void DeleteDirectoryRecursively(CPU& c) {
 
 }  // namespace
 
+fs::path resolve_guest_path(const std::string& guest) {
+    std::lock_guard lk(g_fs);
+    return resolve(guest);
+}
+
 NX_HLE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", QueryMountRomCacheSize);
 NX_HLE("_ZN2nn2fs8MountRomEPKcPvm", MountRom);
 NX_HLE("_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi", QueryMountAddOnContentCacheSize);
@@ -914,4 +917,9 @@ std::string read_game_file(const std::string& relative_to_romfs) {
     return s;
 }
 
-}  // namespace nx
+}  // namespace
+
+fs::path resolve_guest_path(const std::string& guest) {
+    std::lock_guard lk(g_fs);
+    return resolve(guest);
+} nx
