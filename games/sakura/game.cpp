@@ -446,12 +446,16 @@ void game::first_frame() {}
 void game::after_init() {
 #if defined(_WIN32)
     if (!std::getenv("NX_GPU_TIME_FEED")) _putenv_s("NX_GPU_TIME_FEED", "1");
+    if (!std::getenv("NX_TRACE_FS")) _putenv_s("NX_TRACE_FS", "1");
 #else
     setenv("NX_GPU_TIME_FEED", "1", 0);
+    setenv("NX_TRACE_FS", "1", 0);
 #endif
     auto hook_sdk = [&](const char* name, HleFn fn) -> uint64_t {
         uint64_t addr = find_symbol(name);
-        return addr ? hook_function(addr, fn) : 0;
+        if (!addr) return 0;
+        uint64_t orig = hook_function(addr, fn);
+        return orig ? orig : addr;
     };
     g_real_fopen = hook_sdk("fopen", hle_fopen);
     g_real_fclose = hook_sdk("fclose", hle_fclose);
