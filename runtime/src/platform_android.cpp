@@ -711,8 +711,43 @@ static const char* const kDataProbe = "/analysis/main.bin";
 #endif
 static bool has_data(const std::string& root) { return access((root + kDataProbe).c_str(), R_OK) == 0; }
 
+static void redirect_stderr_to_logcat() {
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) return;
+    int pfd[2];
+    if (pipe(pfd) != 0) return;
+    dup2(pfd[1], STDERR_FILENO);
+    close(pfd[1]);
+    pthread_t th;
+    pthread_create(&th, nullptr, [](void* arg) -> void* {
+        int rfd = int(reinterpret_cast<intptr_t>(arg));
+        char buf[1024];
+        std::string line;
+        for (;;) {
+            ssize_t n = read(rfd, buf, sizeof buf);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                break;
+            }
+            for (ssize_t i = 0; i < n; i++) {
+                if (buf[i] == '\n') {
+                    if (!line.empty()) __android_log_write(ANDROID_LOG_WARN, "nier-err", line.c_str());
+                    line.clear();
+                } else if (line.size() < 2000) {
+                    line.push_back(buf[i]);
+                }
+            }
+        }
+        if (!line.empty()) __android_log_write(ANDROID_LOG_WARN, "nier-err", line.c_str());
+        close(rfd);
+        return nullptr;
+    }, reinterpret_cast<void*>(intptr_t(pfd[0])));
+    pthread_detach(th);
+}
+
 extern "C" void android_main(android_app* app) {
     using namespace nx::plat;
+    redirect_stderr_to_logcat();
     g_app = app;
     // Game data: Internal storage/<game title> (put there by the player, needs all-files access) or the app's own
     // external files folder (adb push).

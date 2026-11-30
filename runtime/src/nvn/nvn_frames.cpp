@@ -58,6 +58,7 @@ using namespace nx::vk;
 
 VkQueue vk_queue();                // nvn_vk.cpp
 std::recursive_mutex& gpu_lock();  // nvn_vk.cpp
+void reclaim_staging(uint64_t completed, uint32_t current_part_limit);
 
 namespace {
 
@@ -166,6 +167,7 @@ struct StagingEntry {
     uint8_t* ptr = nullptr;
     uint64_t cap = 0;
     bool reusable = false;  // true for kUploadUsage spill buffers; staging_alloc is TRANSFER_SRC only
+    uint32_t part = 0;
 };
 std::vector<StagingEntry> g_staging;       // active staging/spill buffers in flight
 std::vector<StagingEntry> g_staging_pool;  // retired kUploadUsage spill buffers kept mapped for reuse
@@ -420,6 +422,20 @@ VkCommandBuffer next_part(Slot& s) {
     pass_end_only(s.cbs[s.part], 0);
     gpu_busy_part_end(uint32_t(&s - g_slots), s.part, s.cbs[s.part]);
     if (s.ok && submit_part(s.cbs[s.part], s.fences[s.part], VK_NULL_HANDLE, VK_NULL_HANDLE)) s.queued |= 1u << s.part;
+    const bool heavy_load = g_ring_size && (g_head - g_begin) >= g_ring_size / 2;
+    if (heavy_load && s.queued) {
+        VkFence fences[kMaxParts];
+        uint32_t nf = 0;
+        for (uint32_t k = s.waited; k <= s.part && k < kMaxParts; k++)
+            if (s.queued >> k & 1) fences[nf++] = s.fences[k];
+        wait_fences(fences, nf);
+        s.waited = s.part + 1;
+        retire_through(g_submitted);
+        g_tail = std::max(g_tail, g_head);
+        g_spill_buf = VK_NULL_HANDLE, g_spill_ptr = nullptr, g_spill_size = g_spill_used = g_spill_total = 0;
+        reclaim_staging(g_submitted, s.part + 1);
+        replay::dedup_reset();
+    }
     s.part++;
     s.ok = begin_part(s.cbs[s.part]);
     if (s.ok) gpu_busy_part_begin(uint32_t(&s - g_slots), s.part, s.cbs[s.part]);
@@ -747,6 +763,7 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
                 g_staging_pool_bytes -= reused.cap;
                 g_staging_pool.erase(g_staging_pool.begin() + best);
                 reused.serial = g_submitted + 1;
+                reused.part = g_current ? g_current->part : 0;
                 g_staging.push_back(reused);
             }
         }
@@ -779,7 +796,8 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
         }
         {
             std::lock_guard lk(g_grave_lock);
-            g_staging.push_back({g_submitted + 1, buffer, memory, static_cast<uint8_t*>(p), cap, true});
+            g_staging.push_back({g_submitted + 1, buffer, memory, static_cast<uint8_t*>(p), cap, true,
+                                 g_current ? g_current->part : 0});
         }
         g_staging_count++, g_staging_bytes += cap;
         g_spill_buf = buffer, g_spill_ptr = static_cast<uint8_t*>(p), g_spill_size = cap, g_spill_used = sz;
@@ -902,6 +920,28 @@ bool gpu_wait(uint64_t serial) {
     return true;
 }
 
+void reclaim_staging(uint64_t completed, uint32_t current_part_limit) {
+    std::vector<std::pair<VkBuffer, VkDeviceMemory>> staging;
+    {
+        std::lock_guard lk(g_grave_lock);
+        auto done = std::stable_partition(g_staging.begin(), g_staging.end(), [&](const StagingEntry& e) {
+            if (e.serial <= completed) return false;
+            if (current_part_limit && e.serial == completed + 1 && e.part < current_part_limit) return false;
+            return true;
+        });
+        for (auto it = done; it != g_staging.end(); ++it) {
+            if (it->reusable && g_staging_pool_bytes + it->cap <= kMaxStagingPoolBytes) {
+                g_staging_pool_bytes += it->cap;
+                g_staging_pool.push_back(*it);
+            } else {
+                staging.push_back({it->buffer, it->memory});
+            }
+        }
+        g_staging.erase(done, g_staging.end());
+    }
+    for (auto& [b, m] : staging) p_vkDestroyBuffer(vk_device(), b, nullptr), p_vkFreeMemory(vk_device(), m, nullptr);
+}
+
 void free_retired_images(uint64_t completed) {
     std::vector<std::shared_ptr<GpuImage>> dead;
     {
@@ -920,22 +960,7 @@ void free_retired_images(uint64_t completed) {
         for (auto it = done; it != g_grave.end(); ++it) dead.push_back(std::move(it->second));
         g_grave.erase(done, g_grave.end());
     }
-    std::vector<std::pair<VkBuffer, VkDeviceMemory>> staging;
-    {
-        std::lock_guard lk(g_grave_lock);
-        auto done = std::stable_partition(g_staging.begin(), g_staging.end(),
-                                          [&](const StagingEntry& e) { return e.serial > completed; });
-        for (auto it = done; it != g_staging.end(); ++it) {
-            if (it->reusable && g_staging_pool_bytes + it->cap <= kMaxStagingPoolBytes) {
-                g_staging_pool_bytes += it->cap;
-                g_staging_pool.push_back(*it);
-            } else {
-                staging.push_back({it->buffer, it->memory});
-            }
-        }
-        g_staging.erase(done, g_staging.end());
-    }
-    for (auto& [b, m] : staging) p_vkDestroyBuffer(vk_device(), b, nullptr), p_vkFreeMemory(vk_device(), m, nullptr);
+    reclaim_staging(completed, 0);
     for (auto& img : dead) {
         if (!img || !img->image) continue;
         if (img.use_count() > 1) continue;  // another live texture shares it (image_of): freed with the last one
@@ -1005,7 +1030,8 @@ Upload staging_alloc(uint64_t size) {
         return upload_alloc(size, 16);
     }
     std::lock_guard lk(g_grave_lock);
-    g_staging.push_back({g_submitted + 1, buffer, memory, static_cast<uint8_t*>(p), size, false});
+    g_staging.push_back({g_submitted + 1, buffer, memory, static_cast<uint8_t*>(p), size, false,
+                         g_current ? g_current->part : 0});
     return {buffer, 0, static_cast<uint8_t*>(p)};
 }
 
