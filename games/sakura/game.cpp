@@ -1,11 +1,26 @@
 // Eternal Palace Sakura (0100BC402704C000, update 1.0.1, BID DA9E18B82606D9B7): Unity 6000.0.75f1 IL2CPP + NVN.
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 
 #include <nx/game.h>
 #include <nx/runtime.h>
 
+namespace fs = std::filesystem;
+
 namespace nx {
+
+fs::path resolve_guest_path(const std::string& guest);  // hle_fs.cpp
 
 const game::Info game::kInfo = {"sakura", "Eternal Palace Sakura", 0x0100BC402704C000ull, "io.github.sakurarecomp",
                                 "private/sakura", 0x1000000 /* main.npdm META +0x14 */,
@@ -16,6 +31,372 @@ namespace {
 void zero_stub(CPU& c) { c.x[0] = 0; }
 void noop_stub(CPU&) {}
 
+// ---- POSIX stdio / fd / dir bridge for Switch mount paths ("rom:/...", "save:/...") ----
+constexpr uint64_t kFileTagBase = 0x4600000000ull;
+constexpr uint64_t kFileTagMask = 0xFF00000000ull;
+constexpr uint64_t kDirTagBase  = 0x4700000000ull;
+constexpr int      kFdBase      = 0x400000;
+
+std::mutex g_posix_lock;
+uint64_t g_next_file = 1, g_next_dir = 1;
+int g_next_fd = kFdBase;
+std::unordered_map<uint64_t, FILE*> g_files;
+std::unordered_map<int, int> g_fds;
+struct DirWrap {
+    DIR* d = nullptr;
+    uint64_t dirent_guest = 0;
+};
+std::unordered_map<uint64_t, DirWrap> g_dirs;
+
+uint64_t g_real_fopen = 0, g_real_fclose = 0, g_real_fread = 0, g_real_fwrite = 0, g_real_fseek = 0,
+         g_real_ftell = 0, g_real_fflush = 0, g_real_fgets = 0;
+uint64_t g_real_open = 0, g_real_close = 0, g_real_read = 0, g_real_write = 0, g_real_lseek = 0,
+         g_real_stat = 0, g_real_fstat = 0, g_real_mkdir = 0, g_real_rmdir = 0, g_real_unlink = 0,
+         g_real_rename = 0, g_real_opendir = 0, g_real_readdir = 0, g_real_closedir = 0;
+
+bool is_tagged_file(uint64_t p) { return (p & kFileTagMask) == kFileTagBase; }
+bool is_tagged_dir(uint64_t p) { return (p & kFileTagMask) == kDirTagBase; }
+
+FILE* get_file(uint64_t p) {
+    std::lock_guard lk(g_posix_lock);
+    auto it = g_files.find(p);
+    return it == g_files.end() ? nullptr : it->second;
+}
+
+int get_fd(int fd) {
+    std::lock_guard lk(g_posix_lock);
+    auto it = g_fds.find(fd);
+    return it == g_fds.end() ? -1 : it->second;
+}
+
+std::string resolve_if_mounted(const char* s) {
+    if (!s) return {};
+    if (const char* colon = std::strchr(s, ':')) {
+        if (colon != s) {
+            fs::path p = resolve_guest_path(s);
+            if (!p.empty()) return p.string();
+        }
+    }
+    return {};
+}
+
+void hle_fopen(CPU& c) {
+    const char* path = reinterpret_cast<const char*>(c.x[0]);
+    const char* mode = reinterpret_cast<const char*>(c.x[1]);
+    std::string host = resolve_if_mounted(path);
+    if (!host.empty()) {
+        FILE* f = std::fopen(host.c_str(), mode ? mode : "rb");
+        if (!f) {
+            c.x[0] = 0;
+            return;
+        }
+        std::lock_guard lk(g_posix_lock);
+        uint64_t tag = kFileTagBase + g_next_file++;
+        g_files[tag] = f;
+        c.x[0] = tag;
+        return;
+    }
+    if (g_real_fopen) call(c, g_real_fopen);
+    else c.x[0] = 0;
+}
+
+void hle_fclose(CPU& c) {
+    if (is_tagged_file(c.x[0])) {
+        FILE* f = nullptr;
+        {
+            std::lock_guard lk(g_posix_lock);
+            auto it = g_files.find(c.x[0]);
+            if (it != g_files.end()) {
+                f = it->second;
+                g_files.erase(it);
+            }
+        }
+        c.x[0] = f ? uint64_t(std::fclose(f)) : uint64_t(-1);
+        return;
+    }
+    if (g_real_fclose) call(c, g_real_fclose);
+    else c.x[0] = 0;
+}
+
+void hle_fread(CPU& c) {
+    if (is_tagged_file(c.x[3])) {
+        FILE* f = get_file(c.x[3]);
+        c.x[0] = f ? std::fread(reinterpret_cast<void*>(c.x[0]), size_t(c.x[1]), size_t(c.x[2]), f) : 0;
+        return;
+    }
+    if (g_real_fread) call(c, g_real_fread);
+    else c.x[0] = 0;
+}
+
+void hle_fwrite(CPU& c) {
+    if (is_tagged_file(c.x[3])) {
+        FILE* f = get_file(c.x[3]);
+        c.x[0] = f ? std::fwrite(reinterpret_cast<const void*>(c.x[0]), size_t(c.x[1]), size_t(c.x[2]), f) : 0;
+        return;
+    }
+    if (g_real_fwrite) call(c, g_real_fwrite);
+    else c.x[0] = 0;
+}
+
+void hle_fseek(CPU& c) {
+    if (is_tagged_file(c.x[0])) {
+        FILE* f = get_file(c.x[0]);
+        c.x[0] = f ? uint64_t(fseeko(f, off_t(int64_t(c.x[1])), int(c.x[2]))) : uint64_t(-1);
+        return;
+    }
+    if (g_real_fseek) call(c, g_real_fseek);
+    else c.x[0] = uint64_t(-1);
+}
+
+void hle_ftell(CPU& c) {
+    if (is_tagged_file(c.x[0])) {
+        FILE* f = get_file(c.x[0]);
+        c.x[0] = f ? uint64_t(ftello(f)) : uint64_t(-1);
+        return;
+    }
+    if (g_real_ftell) call(c, g_real_ftell);
+    else c.x[0] = uint64_t(-1);
+}
+
+void hle_fflush(CPU& c) {
+    if (c.x[0] && is_tagged_file(c.x[0])) {
+        FILE* f = get_file(c.x[0]);
+        c.x[0] = f ? uint64_t(std::fflush(f)) : 0;
+        return;
+    }
+    if (g_real_fflush) call(c, g_real_fflush);
+    else c.x[0] = 0;
+}
+
+void hle_fgets(CPU& c) {
+    if (is_tagged_file(c.x[2])) {
+        FILE* f = get_file(c.x[2]);
+        char* r = f ? std::fgets(reinterpret_cast<char*>(c.x[0]), int(c.x[1]), f) : nullptr;
+        c.x[0] = reinterpret_cast<uint64_t>(r);
+        return;
+    }
+    if (g_real_fgets) call(c, g_real_fgets);
+    else c.x[0] = 0;
+}
+
+void hle_open(CPU& c) {
+    const char* path = reinterpret_cast<const char*>(c.x[0]);
+    std::string host = resolve_if_mounted(path);
+    if (!host.empty()) {
+        int flags = int(c.x[1]);
+        mode_t mode = mode_t(c.x[2]);
+        int hfd = ::open(host.c_str(), flags, mode ? mode : 0644);
+        if (hfd < 0) {
+            c.x[0] = uint64_t(-1);
+            return;
+        }
+        std::lock_guard lk(g_posix_lock);
+        int gfd = g_next_fd++;
+        g_fds[gfd] = hfd;
+        c.x[0] = uint64_t(gfd);
+        return;
+    }
+    if (g_real_open) call(c, g_real_open);
+    else c.x[0] = uint64_t(-1);
+}
+
+void hle_close(CPU& c) {
+    int gfd = int(c.x[0]);
+    if (gfd >= kFdBase) {
+        int hfd = -1;
+        {
+            std::lock_guard lk(g_posix_lock);
+            auto it = g_fds.find(gfd);
+            if (it != g_fds.end()) {
+                hfd = it->second;
+                g_fds.erase(it);
+            }
+        }
+        c.x[0] = hfd >= 0 ? uint64_t(::close(hfd)) : uint64_t(-1);
+        return;
+    }
+    if (g_real_close) call(c, g_real_close);
+    else c.x[0] = uint64_t(-1);
+}
+
+void hle_read(CPU& c) {
+    int gfd = int(c.x[0]);
+    if (gfd >= kFdBase) {
+        int hfd = get_fd(gfd);
+        c.x[0] = hfd >= 0 ? uint64_t(::read(hfd, reinterpret_cast<void*>(c.x[1]), size_t(c.x[2]))) : uint64_t(-1);
+        return;
+    }
+    if (g_real_read) call(c, g_real_read);
+    else c.x[0] = uint64_t(-1);
+}
+
+void hle_write(CPU& c) {
+    int gfd = int(c.x[0]);
+    if (gfd >= kFdBase) {
+        int hfd = get_fd(gfd);
+        c.x[0] = hfd >= 0 ? uint64_t(::write(hfd, reinterpret_cast<const void*>(c.x[1]), size_t(c.x[2]))) : uint64_t(-1);
+        return;
+    }
+    if (g_real_write) call(c, g_real_write);
+    else c.x[0] = uint64_t(-1);
+}
+
+void hle_lseek(CPU& c) {
+    int gfd = int(c.x[0]);
+    if (gfd >= kFdBase) {
+        int hfd = get_fd(gfd);
+        c.x[0] = hfd >= 0 ? uint64_t(::lseek(hfd, off_t(int64_t(c.x[1])), int(c.x[2]))) : uint64_t(-1);
+        return;
+    }
+    if (g_real_lseek) call(c, g_real_lseek);
+    else c.x[0] = uint64_t(-1);
+}
+
+void fill_guest_stat(uint64_t dst, const struct stat& st_host) {
+    std::memset(reinterpret_cast<void*>(dst), 0, 128);
+    st<uint32_t>(dst + 0x10, st_host.st_mode);
+    st<int64_t>(dst + 0x30, st_host.st_size);
+}
+
+void hle_stat(CPU& c) {
+    const char* path = reinterpret_cast<const char*>(c.x[0]);
+    std::string host = resolve_if_mounted(path);
+    if (!host.empty()) {
+        struct stat s{};
+        if (::stat(host.c_str(), &s) != 0) {
+            c.x[0] = uint64_t(-1);
+            return;
+        }
+        if (c.x[1]) fill_guest_stat(c.x[1], s);
+        c.x[0] = 0;
+        return;
+    }
+    if (g_real_stat) call(c, g_real_stat);
+    else c.x[0] = uint64_t(-1);
+}
+
+void hle_fstat(CPU& c) {
+    int gfd = int(c.x[0]);
+    if (gfd >= kFdBase) {
+        int hfd = get_fd(gfd);
+        struct stat s{};
+        if (hfd < 0 || ::fstat(hfd, &s) != 0) {
+            c.x[0] = uint64_t(-1);
+            return;
+        }
+        if (c.x[1]) fill_guest_stat(c.x[1], s);
+        c.x[0] = 0;
+        return;
+    }
+    if (g_real_fstat) call(c, g_real_fstat);
+    else c.x[0] = uint64_t(-1);
+}
+
+void hle_mkdir(CPU& c) {
+    std::string host = resolve_if_mounted(reinterpret_cast<const char*>(c.x[0]));
+    if (!host.empty()) {
+        std::error_code ec;
+        fs::create_directories(host, ec);
+        c.x[0] = ec ? uint64_t(-1) : 0;
+        return;
+    }
+    if (g_real_mkdir) call(c, g_real_mkdir);
+    else c.x[0] = uint64_t(-1);
+}
+
+void hle_rmdir(CPU& c) {
+    std::string host = resolve_if_mounted(reinterpret_cast<const char*>(c.x[0]));
+    if (!host.empty()) {
+        c.x[0] = uint64_t(::rmdir(host.c_str()));
+        return;
+    }
+    if (g_real_rmdir) call(c, g_real_rmdir);
+    else c.x[0] = uint64_t(-1);
+}
+
+void hle_unlink(CPU& c) {
+    std::string host = resolve_if_mounted(reinterpret_cast<const char*>(c.x[0]));
+    if (!host.empty()) {
+        c.x[0] = uint64_t(::unlink(host.c_str()));
+        return;
+    }
+    if (g_real_unlink) call(c, g_real_unlink);
+    else c.x[0] = uint64_t(-1);
+}
+
+void hle_rename(CPU& c) {
+    std::string a = resolve_if_mounted(reinterpret_cast<const char*>(c.x[0]));
+    std::string b = resolve_if_mounted(reinterpret_cast<const char*>(c.x[1]));
+    if (!a.empty() && !b.empty()) {
+        c.x[0] = uint64_t(std::rename(a.c_str(), b.c_str()));
+        return;
+    }
+    if (g_real_rename) call(c, g_real_rename);
+    else c.x[0] = uint64_t(-1);
+}
+
+void hle_opendir(CPU& c) {
+    std::string host = resolve_if_mounted(reinterpret_cast<const char*>(c.x[0]));
+    if (!host.empty()) {
+        DIR* d = ::opendir(host.c_str());
+        if (!d) {
+            c.x[0] = 0;
+            return;
+        }
+        std::lock_guard lk(g_posix_lock);
+        uint64_t tag = kDirTagBase + g_next_dir++;
+        g_dirs[tag] = {d, kernel_alloc(0x1000)};
+        c.x[0] = tag;
+        return;
+    }
+    if (g_real_opendir) call(c, g_real_opendir);
+    else c.x[0] = 0;
+}
+
+void hle_readdir(CPU& c) {
+    if (is_tagged_dir(c.x[0])) {
+        DirWrap dw;
+        {
+            std::lock_guard lk(g_posix_lock);
+            auto it = g_dirs.find(c.x[0]);
+            if (it != g_dirs.end()) dw = it->second;
+        }
+        struct dirent* e = dw.d ? ::readdir(dw.d) : nullptr;
+        if (!e || !dw.dirent_guest) {
+            c.x[0] = 0;
+            return;
+        }
+        std::memset(reinterpret_cast<void*>(dw.dirent_guest), 0, 280);
+        st<uint64_t>(dw.dirent_guest + 0x00, e->d_ino);
+        st<int64_t>(dw.dirent_guest + 0x08, e->d_off);
+        st<uint16_t>(dw.dirent_guest + 0x10, 280);
+        st<uint8_t>(dw.dirent_guest + 0x12, e->d_type);
+        std::strncpy(reinterpret_cast<char*>(dw.dirent_guest + 0x13), e->d_name, 255);
+        c.x[0] = dw.dirent_guest;
+        return;
+    }
+    if (g_real_readdir) call(c, g_real_readdir);
+    else c.x[0] = 0;
+}
+
+void hle_closedir(CPU& c) {
+    if (is_tagged_dir(c.x[0])) {
+        DIR* d = nullptr;
+        {
+            std::lock_guard lk(g_posix_lock);
+            auto it = g_dirs.find(c.x[0]);
+            if (it != g_dirs.end()) {
+                d = it->second.d;
+                g_dirs.erase(it);
+            }
+        }
+        c.x[0] = d ? uint64_t(::closedir(d)) : uint64_t(-1);
+        return;
+    }
+    if (g_real_closedir) call(c, g_real_closedir);
+    else c.x[0] = uint64_t(-1);
+}
+
 }  // namespace
 
 NX_HLE("nnProfilerInitialize", zero_stub);
@@ -23,6 +404,29 @@ NX_HLE("nnProfilerRecordHeartbeat", zero_stub);
 NX_HLE("_ZTH15gDeferredAction", noop_stub);
 NX_HLE("_ZTHN14ThreadJobIndex15gActiveJobIndexE", noop_stub);
 NX_HLE("_ZTHN9profiling8Profiler19s_PerThreadProfilerE", noop_stub);
+
+NX_HLE("fopen", hle_fopen);
+NX_HLE("fclose", hle_fclose);
+NX_HLE("fread", hle_fread);
+NX_HLE("fwrite", hle_fwrite);
+NX_HLE("fseek", hle_fseek);
+NX_HLE("ftell", hle_ftell);
+NX_HLE("fflush", hle_fflush);
+NX_HLE("fgets", hle_fgets);
+NX_HLE("open", hle_open);
+NX_HLE("close", hle_close);
+NX_HLE("read", hle_read);
+NX_HLE("write", hle_write);
+NX_HLE("lseek", hle_lseek);
+NX_HLE("stat", hle_stat);
+NX_HLE("fstat", hle_fstat);
+NX_HLE("mkdir", hle_mkdir);
+NX_HLE("rmdir", hle_rmdir);
+NX_HLE("unlink", hle_unlink);
+NX_HLE("rename", hle_rename);
+NX_HLE("opendir", hle_opendir);
+NX_HLE("readdir", hle_readdir);
+NX_HLE("closedir", hle_closedir);
 
 void game::renderer_start() {}
 void game::first_frame() {}
@@ -33,8 +437,33 @@ void game::after_init() {
 #else
     setenv("NX_GPU_TIME_FEED", "1", 0);
 #endif
-    // Unity (libil2cpp) uses POSIX fopen/open inside sdk, which calls sdk's own nn::fs::* directly.
-    // Hook sdk's exported nn::fs functions so they route to our HLE filesystem.
+    auto hook_sdk = [&](const char* name, HleFn fn) -> uint64_t {
+        uint64_t addr = find_symbol(name);
+        return addr ? hook_function(addr, fn) : 0;
+    };
+    g_real_fopen = hook_sdk("fopen", hle_fopen);
+    g_real_fclose = hook_sdk("fclose", hle_fclose);
+    g_real_fread = hook_sdk("fread", hle_fread);
+    g_real_fwrite = hook_sdk("fwrite", hle_fwrite);
+    g_real_fseek = hook_sdk("fseek", hle_fseek);
+    g_real_ftell = hook_sdk("ftell", hle_ftell);
+    g_real_fflush = hook_sdk("fflush", hle_fflush);
+    g_real_fgets = hook_sdk("fgets", hle_fgets);
+    g_real_open = hook_sdk("open", hle_open);
+    g_real_close = hook_sdk("close", hle_close);
+    g_real_read = hook_sdk("read", hle_read);
+    g_real_write = hook_sdk("write", hle_write);
+    g_real_lseek = hook_sdk("lseek", hle_lseek);
+    g_real_stat = hook_sdk("stat", hle_stat);
+    g_real_fstat = hook_sdk("fstat", hle_fstat);
+    g_real_mkdir = hook_sdk("mkdir", hle_mkdir);
+    g_real_rmdir = hook_sdk("rmdir", hle_rmdir);
+    g_real_unlink = hook_sdk("unlink", hle_unlink);
+    g_real_rename = hook_sdk("rename", hle_rename);
+    g_real_opendir = hook_sdk("opendir", hle_opendir);
+    g_real_readdir = hook_sdk("readdir", hle_readdir);
+    g_real_closedir = hook_sdk("closedir", hle_closedir);
+
     if (const LoadedModule* sdk = module_at(find_symbol("nninitInitializeSdkModule"))) {
         size_t hooked = 0;
         for (size_t k = 0; k < sdk->info->symbol_count; k++) {

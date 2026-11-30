@@ -140,6 +140,8 @@ fs::path resolve(const std::string& guest) {
     return it->second / fs::u8path(rest);
 }
 
+fs::path resolve_guest_path(const std::string& guest) { return resolve(guest); }
+
 void mount(const std::string& name, const fs::path& p) {
     fs::create_directories(p);
     g_mounts[name] = p;
