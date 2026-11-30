@@ -65,6 +65,21 @@ void msr(CPU& c, uint32_t sysreg, uint64_t value) {
 // (kernel.cpp: a block per thread at TLS region +0x1F0, where nn::os loads TPIDR_EL0 from).
 constexpr uint64_t kDtInit = 0x30;
 
+static uint64_t dt_init_offset(const ModuleInfo& m) {
+    const uint32_t mod0 = ld<uint32_t>(m.base + 4);
+    if (mod0 && mod0 + 0x1c <= m.data + m.data_size &&
+        std::memcmp(reinterpret_cast<const void*>(m.base + mod0), "MOD0", 4) == 0) {
+        const uint64_t dyn_off = mod0 + int64_t(ld<int32_t>(m.base + mod0 + 4));
+        for (uint64_t a = m.base + dyn_off; a + 16 <= m.base + m.data + m.data_size; a += 16) {
+            const int64_t tag = ld<int64_t>(a);
+            const uint64_t val = ld<uint64_t>(a + 8);
+            if (tag == 0) break;
+            if (tag == 12 /* DT_INIT */ && val) return val;
+        }
+    }
+    return kDtInit;
+}
+
 static void call_preserving(CPU& c, uint64_t target) {
     uint64_t saved[13];
     for (int r = 19; r <= 31; r++) saved[r - 19] = c.x[r];
@@ -75,9 +90,9 @@ static void call_preserving(CPU& c, uint64_t target) {
 // DT_INIT loads the word where it keeps __nnmusl_init_dso's result with `adrp xN, page` ... `ldr w8, [xN, #off]`
 // in its first instructions (SDK 9: adjacent; SDK 16: another adrp in between). Follow the adrp targets until
 // that load.
-static uint64_t init_status_addr(const ModuleInfo& m) {
+static uint64_t init_status_addr(const ModuleInfo& m, uint64_t dt_init) {
     uint64_t page[32] = {};
-    for (uint64_t pc = m.base + kDtInit; pc < m.base + kDtInit + 0x40; pc += 4) {
+    for (uint64_t pc = m.base + dt_init; pc < m.base + dt_init + 0x40; pc += 4) {
         uint32_t w = ld<uint32_t>(pc);
         if ((w & 0x9F000000) == 0x90000000) {  // adrp
             int64_t imm = int64_t(((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3)) << 43 >> 31;  // sign-extended << 12
@@ -110,8 +125,9 @@ static bool tdata_range(const ModuleInfo& m, uint64_t& start, uint64_t& end) {
 }
 
 static void init_module(CPU& c, const ModuleInfo& m) {
-    call_preserving(c, m.base + kDtInit);
-    uint32_t status = ld<uint32_t>(init_status_addr(m));
+    const uint64_t dt_init = dt_init_offset(m);
+    call_preserving(c, m.base + dt_init);
+    uint32_t status = ld<uint32_t>(init_status_addr(m, dt_init));
     if (status == 1)
         for (size_t k = 0; k < m.init_count; k++) call_preserving(c, m.base + m.init_array[k]);
     log("%s constructors: %zu", m.name, status == 1 ? m.init_count : 0);
