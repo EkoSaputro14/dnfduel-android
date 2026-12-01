@@ -98,6 +98,7 @@ void hle_fopen(CPU& c) {
     std::string host = resolve_if_mounted(path);
     if (!host.empty()) {
         FILE* f = std::fopen(host.c_str(), mode ? mode : "rb");
+        log("sakura: fopen(%s) -> host '%s' = %p", path ? path : "", host.c_str(), f);
         if (!f) {
             c.x[0] = 0;
             return;
@@ -198,6 +199,7 @@ void hle_open(CPU& c) {
         int flags = int(c.x[1]);
         mode_t mode = mode_t(c.x[2]);
         int hfd = ::open(host.c_str(), flags, mode ? mode : 0644);
+        log("sakura: open(%s) -> host '%s' = %d", path ? path : "", host.c_str(), hfd);
         if (hfd < 0) {
             c.x[0] = uint64_t(-1);
             return;

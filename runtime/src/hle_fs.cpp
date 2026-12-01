@@ -73,8 +73,9 @@ struct File {
     FILE* f;
     std::string path;
     const nxi::GameImage::Entry* entry = nullptr;  // a RomFS file of the game image (f is null)
-    File(FILE* file, std::string p) : f(file), path(std::move(p)) {}
-    File(const nxi::GameImage::Entry* e, std::string p) : f(nullptr), path(std::move(p)), entry(e) {}
+    int mode = 1;
+    File(FILE* file, std::string p, int m = 1) : f(file), path(std::move(p)), mode(m) {}
+    File(const nxi::GameImage::Entry* e, std::string p, int m = 1) : f(nullptr), path(std::move(p)), entry(e), mode(m) {}
     File(const File&) = delete;  // owns the FILE: one instance only
     File& operator=(const File&) = delete;
     ~File() {
@@ -517,7 +518,7 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
         if (fs::path mp = mod_file(rel); !mp.empty()) {  // a mod's file replaces (or adds to) the game's
             if (FILE* f = plat::fopen_utf8(utf8(mp), "rb")) {
                 uint64_t h = g_next++;
-                g_files[h] = std::make_shared<File>(f, guest);
+                g_files[h] = std::make_shared<File>(f, guest, mode);
                 st<uint64_t>(c.x[0], h);
                 note_open("OpenFile", guest, "ok (mod)");
                 log("fs: mod file %s", rel.c_str());
@@ -533,7 +534,7 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
             return;
         }
         uint64_t h = g_next++;
-        g_files[h] = std::make_shared<File>(e, guest);
+        g_files[h] = std::make_shared<File>(e, guest, mode);
         st<uint64_t>(c.x[0], h);
         note_open("OpenFile", guest, "ok (game file)");
         if (trace_fs()) log("fs: OpenFile(%s, %d) -> %llu (game file)", guest.c_str(), mode, (unsigned long long)h);
@@ -548,6 +549,7 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
         return;
     }
     FILE* f = plat::fopen_utf8(utf8(p), (mode & 2) ? "r+b" : "rb");
+    if (!f && (mode & 2)) f = plat::fopen_utf8(utf8(p), "rb");
     if (!f) {
         note_open("OpenFile", guest, "the host could not open it");
         if (trace_fs()) log("fs: OpenFile(%s) failed to open on the host (errno %d)", guest.c_str(), errno);
@@ -555,7 +557,7 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
         return;
     }
     uint64_t h = g_next++;
-    g_files[h] = std::make_shared<File>(f, guest);
+    g_files[h] = std::make_shared<File>(f, guest, mode);
     st<uint64_t>(c.x[0], h);
     note_open("OpenFile", guest, "ok");
     if (trace_fs()) log("fs: OpenFile(%s, %d) -> %llu", guest.c_str(), mode, (unsigned long long)h);
@@ -822,6 +824,117 @@ void DeleteDirectoryRecursively(CPU& c) {
     c.x[0] = ec ? kPathNotFound : kOk;
 }
 
+void IsMounted(CPU& c) {
+    std::lock_guard lk(g_fs);
+    std::string name = cstr(c.x[0]);
+    while (!name.empty() && (name.back() == ':' || name.back() == '/' || name.back() == '\\')) name.pop_back();
+    bool mounted = g_mounts.count(name) != 0;
+    if (trace_fs()) log("fs: IsMounted(%s) -> %d", name.c_str(), mounted ? 1 : 0);
+    c.x[0] = mounted ? 1 : 0;
+}
+
+void IsMountedDetail(CPU& c) {  // (bool* out, const char* name)
+    std::lock_guard lk(g_fs);
+    std::string name = cstr(c.x[1]);
+    while (!name.empty() && (name.back() == ':' || name.back() == '/' || name.back() == '\\')) name.pop_back();
+    bool mounted = g_mounts.count(name) != 0;
+    if (c.x[0]) st<uint8_t>(c.x[0], mounted ? 1 : 0);
+    if (trace_fs()) log("fs: detail::IsMounted(%s) -> %d", name.c_str(), mounted ? 1 : 0);
+    c.x[0] = kOk;
+}
+
+void RenameFile(CPU& c) {  // (const char* src, const char* dst)
+    std::lock_guard lk(g_fs);
+    fs::path src = resolve(cstr(c.x[0]));
+    fs::path dst = resolve(cstr(c.x[1]));
+    std::error_code ec;
+    if (src.empty() || !fs::exists(src, ec)) {
+        c.x[0] = kPathNotFound;
+        return;
+    }
+    fs::rename(src, dst, ec);
+    c.x[0] = ec ? kPathNotFound : kOk;
+}
+
+void DeleteDirectory(CPU& c) {  // (const char* path)
+    std::lock_guard lk(g_fs);
+    fs::path p = resolve(cstr(c.x[0]));
+    std::error_code ec;
+    if (p.empty() || !fs::is_directory(p, ec)) {
+        c.x[0] = kPathNotFound;
+        return;
+    }
+    fs::remove(p, ec);
+    c.x[0] = ec ? kPathNotFound : kOk;
+}
+
+void RenameDirectory(CPU& c) {  // (const char* src, const char* dst)
+    std::lock_guard lk(g_fs);
+    fs::path src = resolve(cstr(c.x[0]));
+    fs::path dst = resolve(cstr(c.x[1]));
+    std::error_code ec;
+    if (src.empty() || !fs::is_directory(src, ec)) {
+        c.x[0] = kPathNotFound;
+        return;
+    }
+    fs::rename(src, dst, ec);
+    c.x[0] = ec ? kPathNotFound : kOk;
+}
+
+void CleanDirectoryRecursively(CPU& c) {  // (const char* path)
+    std::lock_guard lk(g_fs);
+    fs::path p = resolve(cstr(c.x[0]));
+    std::error_code ec;
+    if (p.empty() || !fs::is_directory(p, ec)) {
+        c.x[0] = kPathNotFound;
+        return;
+    }
+    for (auto& entry : fs::directory_iterator(p, ec)) {
+        fs::remove_all(entry.path(), ec);
+    }
+    c.x[0] = kOk;
+}
+
+void GetFreeSpaceSize(CPU& c) {  // (s64* out, const char* path)
+    if (c.x[0]) st<int64_t>(c.x[0], 64ll * 1024 * 1024 * 1024);
+    c.x[0] = kOk;
+}
+
+void GetFileOpenMode(CPU& c) {  // (FileHandle)
+    std::lock_guard lk(g_fs);
+    auto it = g_files.find(c.x[0]);
+    c.x[0] = it != g_files.end() ? uint64_t(it->second->mode) : 1;
+}
+
+void MountSaveDataReadOnly(CPU& c) {  // (const char* name, ApplicationId appId, const Uid& uid)
+    std::lock_guard lk(g_fs);
+    std::string name = cstr(c.x[0]);
+    mount(name, save_dir_of(c.x[2]));
+    c.x[0] = kOk;
+}
+
+void IsSaveDataExistingWithAppId(CPU& c) {  // (ApplicationId appId, const Uid& uid)
+    c.x[0] = 1;
+}
+
+void CommitMulti(CPU& c) {  // (const char* const* mountNames, int count)
+    c.x[0] = kOk;
+}
+
+void SetAllocator(CPU&) {}
+
+void GetRamDiskBufferSize(CPU& c) {  // (size_t size)
+    c.x[0] = c.x[0] + 0x1000;
+}
+
+void MountRamDisk(CPU& c) {  // (const char* name, void* buf, size_t bufSize)
+    std::lock_guard lk(g_fs);
+    std::string name = cstr(c.x[0]);
+    fs::path p = data_root() / "ramdisk";
+    mount(name, p);
+    c.x[0] = kOk;
+}
+
 }  // namespace
 
 fs::path resolve_guest_path(const std::string& guest) {
@@ -870,6 +983,20 @@ NX_HLE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvmRKNS0_10ReadOptionE", ReadFile
 NX_HLE("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", IsSaveDataExisting);
 NX_HLE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", SetFileSize);
 NX_HLE("_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc", DeleteDirectoryRecursively);
+NX_HLE("_ZN2nn2fs9IsMountedEPKc", IsMounted);
+NX_HLE("_ZN2nn2fs6detail9IsMountedEPbPKc", IsMountedDetail);
+NX_HLE("_ZN2nn2fs10RenameFileEPKcS2_", RenameFile);
+NX_HLE("_ZN2nn2fs15DeleteDirectoryEPKc", DeleteDirectory);
+NX_HLE("_ZN2nn2fs15RenameDirectoryEPKcS2_", RenameDirectory);
+NX_HLE("_ZN2nn2fs25CleanDirectoryRecursivelyEPKc", CleanDirectoryRecursively);
+NX_HLE("_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", GetFreeSpaceSize);
+NX_HLE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", GetFileOpenMode);
+NX_HLE("_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE", MountSaveDataReadOnly);
+NX_HLE("_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE", IsSaveDataExistingWithAppId);
+NX_HLE("_ZN2nn2fs6CommitEPKPKci", CommitMulti);
+NX_HLE("_ZN2nn2fs12SetAllocatorEPFPvmEPFvS1_mE", SetAllocator);
+NX_HLE("_ZN2nn2fs20GetRamDiskBufferSizeEm", GetRamDiskBufferSize);
+NX_HLE("_ZN2nn2fs12MountRamDiskEPKcPvm", MountRamDisk);
 
 void log_recent_files() {
     std::unique_lock lk(g_recent_lock, std::try_to_lock);
