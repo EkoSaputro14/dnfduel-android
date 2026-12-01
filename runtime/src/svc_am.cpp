@@ -254,6 +254,11 @@ std::shared_ptr<Service> application_functions() {
             c.push<uint64_t>(code);
             return 0u;
         };
+        s.cmds[22] = [](IpcCtx& c) {                                      // GetDefaultDisplayResolution
+            c.push<int32_t>(1280);
+            c.push<int32_t>(720);
+            return 0u;
+        };
         s.cmds[40] = [](IpcCtx& c) { c.push<uint8_t>(0); return 0u; };  // NotifyRunning
         s.cmds[50] = [](IpcCtx& c) {                                     // GetPseudoDeviceId
             c.push<uint64_t>(0x1234);
