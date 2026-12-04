@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <nx/game.h>
 #include <nx/runtime.h>
 
 #include "kernel.h"
