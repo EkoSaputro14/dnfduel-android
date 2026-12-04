@@ -25,7 +25,7 @@ fs::path resolve_guest_path(const std::string& guest);  // hle_fs.cpp
 
 const game::Info game::kInfo = {"dnfduel", "DNF Duel", 0x0100380017D3E000ull, "io.github.dnfduelrecomp",
                                 "private/dnfduel", 0x5000000 /* main.npdm META +0x14 */,
-                                "7E3B875A3F823346"};
+                                "7E3B875A3F823346", true /* vamm_enabled */};
 
 namespace {
 
