@@ -16,6 +16,10 @@
 #include <memory>
 #include <mutex>
 
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+
 #include <nx/runtime.h>
 
 #include "platform.h"
@@ -220,6 +224,66 @@ bool read_whole(const std::string& path, std::string& out) {
     return ok;
 }
 
+bool translate_runtime(const uint8_t* code, uint32_t code_size, const uint8_t* ctrl, const std::string& hash,
+                       const std::string& dir, std::vector<uint32_t>& out_words, std::string& out_res) {
+#if !defined(_WIN32)
+    using TranslateFn = int (*)(const void*, int, const void*, int, void*, int, int*, char*, int);
+    static TranslateFn s_fn = []() -> TranslateFn {
+        void* lib = dlopen("libspirvharness.so", RTLD_NOW);
+        if (!lib) {
+            log("nvn: runtime shader translator unavailable: %s", dlerror());
+            return nullptr;
+        }
+        auto fn = reinterpret_cast<TranslateFn>(dlsym(lib, "spirv_harness_translate"));
+        if (!fn) log("nvn: spirv_harness_translate symbol missing in libspirvharness.so");
+        return fn;
+    }();
+    if (!s_fn) return false;
+
+    std::vector<uint8_t> spv_buf(256 * 1024);
+    char res_buf[4096] = {};
+    int spv_len = 0;
+    int rc = s_fn(code, int(code_size), ctrl, 0x880, spv_buf.data(), int(spv_buf.size()), &spv_len, res_buf,
+                  int(sizeof(res_buf)));
+    if (rc == -2 && spv_len > 0) {
+        spv_buf.resize(size_t(spv_len));
+        rc = s_fn(code, int(code_size), ctrl, 0x880, spv_buf.data(), int(spv_buf.size()), &spv_len, res_buf,
+                  int(sizeof(res_buf)));
+    }
+    if (rc != 0 || spv_len <= 0 || (spv_len % 4) != 0) {
+        log("nvn: runtime translation failed for %s (rc=%d, len=%d)", hash.c_str(), rc, spv_len);
+        return false;
+    }
+    out_words.resize(size_t(spv_len) / 4);
+    std::memcpy(out_words.data(), spv_buf.data(), size_t(spv_len));
+    out_res = res_buf;
+
+    plat::make_dirs(dir);
+    if (FILE* f = plat::fopen_utf8(dir + hash + ".spv", "wb")) {
+        std::fwrite(out_words.data(), 1, size_t(spv_len), f);
+        std::fclose(f);
+    }
+    bool need_header = false;
+    if (FILE* chk = plat::fopen_utf8(dir + "results.tsv", "rb")) {
+        plat::fseek64(chk, 0, SEEK_END);
+        need_header = plat::ftell64(chk) <= 0;
+        std::fclose(chk);
+    } else {
+        need_header = true;
+    }
+    if (FILE* tf = plat::fopen_utf8(dir + "results.tsv", "ab")) {
+        if (need_header) std::fprintf(tf, "hash\tresources\n");
+        std::fprintf(tf, "%s\t%s\n", hash.c_str(), out_res.c_str());
+        std::fclose(tf);
+    }
+    log("nvn: runtime-translated shader %s (%d bytes SPIR-V)", hash.c_str(), spv_len);
+    return true;
+#else
+    (void)code; (void)code_size; (void)ctrl; (void)hash; (void)dir; (void)out_words; (void)out_res;
+    return false;
+#endif
+}
+
 struct Cache {
     std::mutex lock;
     std::unordered_map<std::string, std::unique_ptr<ShaderInfo>> by_hash;  // null: no usable .spv (logged once)
@@ -267,25 +331,32 @@ const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
     }
     std::unique_ptr<ShaderInfo>& slot = k.by_hash[hash];
     std::string bytes;
+    std::vector<uint32_t> words;
     if (!read_whole(dir + hash + ".spv", bytes) || bytes.size() % 4 || bytes.empty()) {
-        log("nvn: shader %s (code %#x bytes, control %llx): no %s%s.spv", hash.c_str(), c.code_size,
-            (unsigned long long)control, dir.c_str(), hash.c_str());
-        if (std::getenv("NX_DUMP_SHADER_MISSES")) {  // for translating shaders the offline inventory missed
-            std::string out = plat::data_root() + "/shader_misses/";
-            plat::make_dirs(out);
-            if (FILE* f = plat::fopen_utf8(out + "code_" + hash + ".bin", "wb")) {
-                std::fwrite(code, 1, c.code_size, f);
-                std::fclose(f);
+        std::string runtime_res;
+        if (translate_runtime(code, c.code_size, ctrl, hash, dir, words, runtime_res)) {
+            k.resources[hash] = std::move(runtime_res);
+        } else {
+            log("nvn: shader %s (code %#x bytes, control %llx): no %s%s.spv", hash.c_str(), c.code_size,
+                (unsigned long long)control, dir.c_str(), hash.c_str());
+            if (std::getenv("NX_DUMP_SHADER_MISSES")) {  // for translating shaders the offline inventory missed
+                std::string out = plat::data_root() + "/shader_misses/";
+                plat::make_dirs(out);
+                if (FILE* f = plat::fopen_utf8(out + "code_" + hash + ".bin", "wb")) {
+                    std::fwrite(code, 1, c.code_size, f);
+                    std::fclose(f);
+                }
+                if (FILE* f = plat::fopen_utf8(out + "ctrl_" + hash + ".bin", "wb")) {
+                    std::fwrite(ctrl, 1, 0x880, f);
+                    std::fclose(f);
+                }
             }
-            if (FILE* f = plat::fopen_utf8(out + "ctrl_" + hash + ".bin", "wb")) {
-                std::fwrite(ctrl, 1, 0x880, f);
-                std::fclose(f);
-            }
+            return nullptr;
         }
-        return nullptr;
+    } else {
+        words.resize(bytes.size() / 4);
+        std::memcpy(words.data(), bytes.data(), bytes.size());
     }
-    std::vector<uint32_t> words(bytes.size() / 4);
-    std::memcpy(words.data(), bytes.data(), bytes.size());
     auto res = k.resources.find(hash);
     auto info = std::make_unique<ShaderInfo>();
     std::string error;

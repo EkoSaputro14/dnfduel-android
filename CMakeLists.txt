@@ -313,6 +313,15 @@ if(ANDROID AND NX_GAME STREQUAL "sakura")
     target_link_options(sakuraimport PRIVATE -Wl,-z,max-page-size=16384)
 endif()
 
+if(ANDROID AND NX_GAME STREQUAL "dnfduel")
+    add_library(dnfduelimport SHARED games/dnfduel/import/dnfduel_import_jni.cpp
+        "${NX_IMPORTER_DIR}/nximport.cpp" "${NX_IMPORTER_DIR}/nxcrypto.cpp")
+    target_include_directories(dnfduelimport PRIVATE "${NX_IMPORTER_DIR}" games/dnfduel/import)
+    target_compile_options(dnfduelimport PRIVATE -O2 -fvisibility=hidden -march=armv8-a+crypto)
+    target_link_libraries(dnfduelimport PRIVATE log dl)
+    target_link_options(dnfduelimport PRIVATE -Wl,-z,max-page-size=16384)
+endif()
+
 # NX_RELEASE: the runtime and the game's glue only (the recompiled game code does not change with it).
 if(NX_RELEASE)
     target_compile_definitions(${NX_GAME} PRIVATE NX_RELEASE)

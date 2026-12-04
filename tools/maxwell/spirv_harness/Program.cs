@@ -88,7 +88,7 @@ namespace SpirvHarness
         }
 
         // One code block through the translator. Never throws: failures are recorded in the result.
-        static Result Translate(byte[] code, byte[] ctrl, out byte[] spv, bool glsl = false)
+        public static Result Translate(byte[] code, byte[] ctrl, out byte[] spv, bool glsl = false)
         {
             Result r = new();
             spv = null;
