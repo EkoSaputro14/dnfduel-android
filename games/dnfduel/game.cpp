@@ -54,6 +54,38 @@ uint64_t g_real_open = 0, g_real_close = 0, g_real_read = 0, g_real_write = 0, g
          g_real_stat = 0, g_real_fstat = 0, g_real_mkdir = 0, g_real_rmdir = 0, g_real_unlink = 0,
          g_real_rename = 0, g_real_opendir = 0, g_real_readdir = 0, g_real_closedir = 0;
 uint64_t g_real_vabort = 0;
+uint64_t g_real_query_mem = 0, g_real_alloc_region = 0, g_real_set_heap = 0, g_real_alloc_block = 0;
+
+void hle_query_mem(CPU& c) {
+    uint64_t out = c.x[0];
+    if (g_real_query_mem) call(c, g_real_query_mem);
+    auto* p = reinterpret_cast<const uint64_t*>(out);
+    log("dnfduel QueryMemoryInfo: avail=%llx used=%llx free=%llx heap=%llx",
+        (unsigned long long)p[0], (unsigned long long)p[1],
+        (unsigned long long)(p[0] > p[1] ? p[0] - p[1] : 0), (unsigned long long)p[2]);
+}
+
+void hle_alloc_region(CPU& c) {
+    uint64_t out = c.x[0], size = c.x[1];
+    if (g_real_alloc_region) call(c, g_real_alloc_region);
+    uint64_t addr = out ? *reinterpret_cast<uint64_t*>(out) : 0;
+    log("dnfduel AllocateAddressRegion(size=%llx) -> rc=%x addr=%llx",
+        (unsigned long long)size, (unsigned int)c.x[0], (unsigned long long)addr);
+}
+
+void hle_set_heap(CPU& c) {
+    uint64_t size = c.x[0];
+    if (g_real_set_heap) call(c, g_real_set_heap);
+    log("dnfduel SetMemoryHeapSize(size=%llx) -> rc=%x", (unsigned long long)size, (unsigned int)c.x[0]);
+}
+
+void hle_alloc_block(CPU& c) {
+    uint64_t out = c.x[0], size = c.x[1];
+    if (g_real_alloc_block) call(c, g_real_alloc_block);
+    uint64_t addr = out ? *reinterpret_cast<uint64_t*>(out) : 0;
+    log("dnfduel AllocateMemoryBlock(size=%llx) -> rc=%x addr=%llx",
+        (unsigned long long)size, (unsigned int)c.x[0], (unsigned long long)addr);
+}
 
 void hle_vabort(CPU& c) {
     const char* expr = reinterpret_cast<const char*>(c.x[0]);
@@ -482,6 +514,10 @@ void game::after_init() {
     g_real_readdir = hook_sdk("readdir", hle_readdir);
     g_real_closedir = hook_sdk("closedir", hle_closedir);
     g_real_vabort = hook_sdk("_ZN2nn4diag6detail10VAbortImplEPKcS3_S3_iPKNS_6ResultEPKNS_2os17UserExceptionInfoES3_RSt9__va_list", hle_vabort);
+    g_real_query_mem = hook_sdk("_ZN2nn2os15QueryMemoryInfoEPNS0_10MemoryInfoE", hle_query_mem);
+    g_real_alloc_region = hook_sdk("_ZN2nn2os21AllocateAddressRegionEPmm", hle_alloc_region);
+    g_real_set_heap = hook_sdk("_ZN2nn2os17SetMemoryHeapSizeEm", hle_set_heap);
+    g_real_alloc_block = hook_sdk("_ZN2nn2os19AllocateMemoryBlockEPmm", hle_alloc_block);
 
     if (const LoadedModule* sdk = module_at(find_symbol("nninitInitializeSdkModule"))) {
         size_t hooked = 0;
