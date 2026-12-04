@@ -61,6 +61,7 @@ void memory_init();
 bool commit(uint64_t addr, uint64_t size);   // make [addr, addr+size) read/write
 void decommit(uint64_t addr, uint64_t size);
 uint64_t kernel_alloc(uint64_t size, uint64_t align = 0x1000);  // from the kernel region
+uint32_t set_heap_size(uint64_t size);
 
 // Horizon memory states for QueryMemory.
 enum MemState : uint32_t {

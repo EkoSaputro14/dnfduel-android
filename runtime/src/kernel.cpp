@@ -77,6 +77,15 @@ KThread* self_thread() { return t_self; }
 
 uint64_t heap_size() { return g_heap_size; }
 
+uint32_t set_heap_size(uint64_t size) {
+    if (size > kHeapMax) return 0xD001;
+    if (size > g_heap_size) commit(kHeapBase + g_heap_size, size - g_heap_size);
+    vm_set(kHeapBase, kHeapMax, kMemInaccessible, 0);
+    if (size) vm_set(kHeapBase, size, kMemHeap, 3);
+    g_heap_size = size;
+    return 0;
+}
+
 CPU& current_cpu() { return t_self->ctx; }
 
 #if NX_NCE

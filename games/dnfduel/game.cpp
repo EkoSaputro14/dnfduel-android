@@ -1,6 +1,7 @@
 // DNF Duel (0100380017D3E000, BID 7E3B875A3F823346): Unreal Engine 4 (RED) + NVN.
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -67,24 +68,48 @@ void hle_query_mem(CPU& c) {
 
 void hle_alloc_region(CPU& c) {
     uint64_t out = c.x[0], size = c.x[1];
-    if (g_real_alloc_region) call(c, g_real_alloc_region);
-    uint64_t addr = out ? *reinterpret_cast<uint64_t*>(out) : 0;
-    log("dnfduel AllocateAddressRegion(size=%llx) -> rc=%x addr=%llx",
-        (unsigned long long)size, (unsigned int)c.x[0], (unsigned long long)addr);
+    void* p = mmap(nullptr, size_t(size), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        log("dnfduel AllocateAddressRegion(size=%llx) FAILED errno=%d", (unsigned long long)size, errno);
+        c.x[0] = 0xD001;
+        return;
+    }
+    if (out) *reinterpret_cast<uint64_t*>(out) = reinterpret_cast<uint64_t>(p);
+    log("dnfduel AllocateAddressRegion(size=%llx) -> 0 addr=%p", (unsigned long long)size, p);
+    c.x[0] = 0;
 }
 
 void hle_set_heap(CPU& c) {
     uint64_t size = c.x[0];
-    if (g_real_set_heap) call(c, g_real_set_heap);
-    log("dnfduel SetMemoryHeapSize(size=%llx) -> rc=%x", (unsigned long long)size, (unsigned int)c.x[0]);
+    uint32_t rc = set_heap_size(size);
+    log("dnfduel SetMemoryHeapSize(size=%llx) -> rc=%x", (unsigned long long)size, rc);
+    c.x[0] = rc;
 }
 
 void hle_alloc_block(CPU& c) {
     uint64_t out = c.x[0], size = c.x[1];
-    if (g_real_alloc_block) call(c, g_real_alloc_block);
-    uint64_t addr = out ? *reinterpret_cast<uint64_t*>(out) : 0;
-    log("dnfduel AllocateMemoryBlock(size=%llx) -> rc=%x addr=%llx",
-        (unsigned long long)size, (unsigned int)c.x[0], (unsigned long long)addr);
+    void* p = mmap(nullptr, size_t(size), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        log("dnfduel AllocateMemoryBlock(size=%llx) FAILED errno=%d", (unsigned long long)size, errno);
+        c.x[0] = 0xD001;
+        return;
+    }
+    if (out) *reinterpret_cast<uint64_t*>(out) = reinterpret_cast<uint64_t>(p);
+    log("dnfduel AllocateMemoryBlock(size=%llx) -> 0 addr=%p", (unsigned long long)size, p);
+    c.x[0] = 0;
+}
+
+void hle_alloc_pages(CPU& c) {
+    uint64_t addr = c.x[0], size = c.x[1];
+    int rc = mprotect(reinterpret_cast<void*>(addr), size_t(size), PROT_READ | PROT_WRITE);
+    c.x[0] = rc == 0 ? 0 : 0xD001;
+}
+
+void hle_free_pages(CPU& c) {
+    uint64_t addr = c.x[0], size = c.x[1];
+    madvise(reinterpret_cast<void*>(addr), size_t(size), MADV_DONTNEED);
+    mprotect(reinterpret_cast<void*>(addr), size_t(size), PROT_NONE);
+    c.x[0] = 0;
 }
 
 void hle_vabort(CPU& c) {
@@ -450,6 +475,12 @@ NX_HLE("nnProfilerRecordHeartbeat", zero_stub);
 NX_HLE("_ZTH15gDeferredAction", noop_stub);
 NX_HLE("_ZTHN14ThreadJobIndex15gActiveJobIndexE", noop_stub);
 NX_HLE("_ZTHN9profiling8Profiler19s_PerThreadProfilerE", noop_stub);
+
+NX_HLE("_ZN2nn2os21AllocateAddressRegionEPmm", hle_alloc_region);
+NX_HLE("_ZN2nn2os17SetMemoryHeapSizeEm", hle_set_heap);
+NX_HLE("_ZN2nn2os19AllocateMemoryBlockEPmm", hle_alloc_block);
+NX_HLE("_ZN2nn2os19AllocateMemoryPagesEmm", hle_alloc_pages);
+NX_HLE("_ZN2nn2os15FreeMemoryPagesEmm", hle_free_pages);
 
 NX_HLE("fopen", hle_fopen);
 NX_HLE("fclose", hle_fclose);
