@@ -2,7 +2,7 @@ name: Build DNF Duel Android APK
 
 on:
   push:
-    branches: [ dnfduel ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
