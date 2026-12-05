@@ -57,7 +57,7 @@ uint64_t g_real_open = 0, g_real_close = 0, g_real_read = 0, g_real_write = 0, g
          g_real_rename = 0, g_real_opendir = 0, g_real_readdir = 0, g_real_closedir = 0;
 uint64_t g_real_vabort = 0;
 uint64_t g_real_query_mem = 0, g_real_alloc_region = 0, g_real_set_heap = 0, g_real_alloc_block = 0;
-uint64_t g_real_pak_read_req = 0;
+uint64_t g_real_pak_read_req = 0, g_main_base = 0;
 
 void hle_pak_read_req(CPU& c) {
     const uint64_t handle = c.x[0];
@@ -71,7 +71,10 @@ void hle_pak_read_req(CPU& c) {
         const int32_t blocks_num = ld<int32_t>(handle + 0xd8);
         const int32_t m1 = ld<int32_t>(handle + 0x144);
         const int32_t m2 = ld<int32_t>(handle + 0x148);
-        if (blocks_num > 0 && block_size > 0) {
+        const uint32_t none_idx = g_main_base ? ld<uint32_t>(g_main_base + 0x805bb40ull) : 0x2d0u;
+        const bool is_compressed = !(m1 == int32_t(none_idx) && m2 == 0);
+        // Uncompressed requests branch to 0xc6b20c and never index blocks[]; clamping them zeroed asset reads.
+        if (is_compressed && blocks_num > 0 && block_size > 0) {
             const int64_t max_bytes = int64_t(blocks_num) * int64_t(block_size);
             const int64_t eff_size = (size == 0x7fffffffffffffffLL) ? (int64_t(file_size) - offset) : size;
             if (offset < 0 || eff_size < 0 || offset + eff_size > max_bytes) {
@@ -616,6 +619,7 @@ void game::after_init() {
     }
 
     if (const LoadedModule* main_mod = module_at(find_symbol("nnMain"))) {
+        g_main_base = main_mod->base;
         auto install_tramp = [](uint64_t site, const uint32_t expected[4], void* cave, size_t cave_bytes) -> bool {
             if (std::memcmp(reinterpret_cast<const void*>(site), expected, 16) != 0) return false;
             mprotect(cave, 4096, PROT_READ | PROT_EXEC);
