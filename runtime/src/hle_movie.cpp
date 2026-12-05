@@ -946,7 +946,12 @@ void ExtractorDeletingDtor(CPU& c) {
         call(c, del);
     }
 }
-void ExtractorSetDataSource(CPU& c) { c.x[0] = 1; }  // non-zero status (unsupported)
+void ExtractorSetDataSource(CPU& c) {
+    static int logged = 0;
+    if (logged++ < 8)
+        log("movie: Extractor::SetDataSource (%s) from %s", hle_current_name(), describe(c.x[30]).c_str());
+    c.x[0] = 1;
+}  // non-zero status (unsupported)
 void ExtractorGetTrackCount(CPU& c) {
     if (c.x[1]) st<int32_t>(c.x[1], 0);
     c.x[0] = 1;

@@ -540,7 +540,12 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
         case 0x08: {  // CreateThread(entry x1, arg x2, stack_top x3, prio w4, core w5) -> handle
             auto t = new_thread(c.x[1], c.x[2], c.x[3], int(c.x[4]), int32_t(c.x[5]));
             c.x[1] = t->handle;
-            if (g_trace) log("CreateThread %s handle %x", describe(t->entry).c_str(), t->handle);
+            static int n_logged = 0;
+            if (g_trace || n_logged++ < 64) {
+                log("CreateThread handle %x entry %s arg %llx prio %d core %d from %s", t->handle,
+                    describe(t->entry).c_str(), (unsigned long long)c.x[2], int(c.x[4]), int32_t(c.x[5]),
+                    describe(c.x[30]).c_str());
+            }
             break;
         }
         case 0x09: {  // StartThread(handle)

@@ -100,6 +100,7 @@ ServiceRegistrar r_aoc("aoc:u", [] {
             c.out_copy.push_back(handle_add(e));
             return 0u;
         };
+        s.cmds[10] = s.cmds[8];                                           // GetAddOnContentListChangedEventWithModuleId
     });
 });
 
