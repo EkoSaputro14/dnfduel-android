@@ -563,11 +563,27 @@ void game::after_init() {
     }
 
     if (const LoadedModule* main_mod = module_at(find_symbol("nnMain"))) {
-        // Guard FViewInfo::SetupUniformBufferParameters ([GEngine+0x6e0]+0x78) against NULL during early frames,
+        auto install_tramp = [](uint64_t site, const uint32_t expected[4], void* cave, size_t cave_bytes) -> bool {
+            if (std::memcmp(reinterpret_cast<const void*>(site), expected, 16) != 0) return false;
+            mprotect(cave, 4096, PROT_READ | PROT_EXEC);
+            __builtin___clear_cache(static_cast<char*>(cave), static_cast<char*>(cave) + cave_bytes);
+            const uintptr_t pg = uintptr_t(site) & ~uintptr_t(4095);
+            const size_t pg_len = ((uintptr_t(site) + 16) - pg + 4095) & ~size_t(4095);
+            if (mprotect(reinterpret_cast<void*>(pg), pg_len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+                mprotect(reinterpret_cast<void*>(pg), pg_len, PROT_READ | PROT_WRITE);
+            uint32_t tramp[4] = {0x58000050u, 0xd61f0200u, 0, 0};
+            *reinterpret_cast<uint64_t*>(tramp + 2) = reinterpret_cast<uint64_t>(cave);
+            std::memcpy(reinterpret_cast<void*>(site), tramp, sizeof(tramp));
+            mprotect(reinterpret_cast<void*>(pg), pg_len, PROT_READ | PROT_EXEC);
+            __builtin___clear_cache(reinterpret_cast<char*>(site), reinterpret_cast<char*>(site) + 16);
+            return true;
+        };
+
+        // 1. Guard FViewInfo::SetupUniformBufferParameters ([GEngine+0x6e0]+0x78) against NULL,
         // falling back to GBlackTexture->TextureRHI (main+0x87c0fc0 -> +0x10).
-        const uint64_t site = main_mod->base + 0xbbcbd0ull;
-        const uint32_t expected[4] = {0xf9403d08u, 0xf9400908u, 0xf907e268u, 0xb9433a88u};
-        if (std::memcmp(reinterpret_cast<const void*>(site), expected, sizeof(expected)) == 0) {
+        {
+            const uint64_t site = main_mod->base + 0xbbcbd0ull;
+            const uint32_t expected[4] = {0xf9403d08u, 0xf9400908u, 0xf907e268u, 0xb9433a88u};
             void* cave = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (cave != MAP_FAILED) {
                 auto* w = static_cast<uint32_t*>(cave);
@@ -583,22 +599,41 @@ void game::after_init() {
                 w[9] = 0xd61f0200u;  // br x16
                 *reinterpret_cast<uint64_t*>(w + 10) = main_mod->base + 0xbbcbe0ull;
                 *reinterpret_cast<uint64_t*>(w + 12) = main_mod->base + 0x87c0fc0ull;
-                mprotect(cave, 4096, PROT_READ | PROT_EXEC);
-                __builtin___clear_cache(static_cast<char*>(cave), static_cast<char*>(cave) + 64);
-
-                const uintptr_t pg = uintptr_t(site) & ~uintptr_t(4095);
-                const size_t pg_len = ((uintptr_t(site) + 16) - pg + 4095) & ~size_t(4095);
-                if (mprotect(reinterpret_cast<void*>(pg), pg_len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
-                    mprotect(reinterpret_cast<void*>(pg), pg_len, PROT_READ | PROT_WRITE);
-                uint32_t tramp[4] = {0x58000050u, 0xd61f0200u, 0, 0};
-                *reinterpret_cast<uint64_t*>(tramp + 2) = reinterpret_cast<uint64_t>(cave);
-                std::memcpy(reinterpret_cast<void*>(site), tramp, sizeof(tramp));
-                mprotect(reinterpret_cast<void*>(pg), pg_len, PROT_READ | PROT_EXEC);
-                __builtin___clear_cache(reinterpret_cast<char*>(site), reinterpret_cast<char*>(site) + 16);
-                log("dnfduel: patched null guard at main+bbcbd0 -> %p", cave);
+                if (install_tramp(site, expected, cave, 64))
+                    log("dnfduel: patched null guard at main+bbcbd0 -> %p", cave);
+                else {
+                    munmap(cave, 4096);
+                    log("dnfduel: main+bbcbd0 signature mismatch");
+                }
             }
-        } else {
-            log("dnfduel: main+bbcbd0 signature mismatch");
+        }
+
+        // 2. Guard Tonemap ([GEngine+0x310]+0x78) against NULL, falling back to GBlackTexture.
+        {
+            const uint64_t site = main_mod->base + 0xbe54ccull;
+            const uint32_t expected[4] = {0x292b2bb4u, 0x292c2fa9u, 0xf9418908u, 0xf9403d08u};
+            void* cave = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (cave != MAP_FAILED) {
+                auto* w = static_cast<uint32_t*>(cave);
+                w[0] = 0x292b2bb4u;  // stp w20, w9, [x21, #0x158]
+                w[1] = 0x292c2fa9u;  // stp w9, w10, [x21, #0x160]
+                w[2] = 0xf9418908u;  // ldr x8, [x8, #0x310]
+                w[3] = 0xb4000068u;  // cbz x8, +0x0c (w[6])
+                w[4] = 0xf9403d08u;  // ldr x8, [x8, #0x78]
+                w[5] = 0xb5000068u;  // cbnz x8, +0x0c (w[8])
+                w[6] = 0x580000c8u;  // ldr x8, +0x18 (w[12]: &GBlackTexture)
+                w[7] = 0xf9400108u;  // ldr x8, [x8]
+                w[8] = 0x58000050u;  // ldr x16, +0x08 (w[10]: resume at main+be54dc)
+                w[9] = 0xd61f0200u;  // br x16
+                *reinterpret_cast<uint64_t*>(w + 10) = main_mod->base + 0xbe54dcull;
+                *reinterpret_cast<uint64_t*>(w + 12) = main_mod->base + 0x87c0fc0ull;
+                if (install_tramp(site, expected, cave, 64))
+                    log("dnfduel: patched null guard at main+be54cc -> %p", cave);
+                else {
+                    munmap(cave, 4096);
+                    log("dnfduel: main+be54cc signature mismatch");
+                }
+            }
         }
     }
 }
