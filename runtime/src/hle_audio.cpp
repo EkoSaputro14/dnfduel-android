@@ -362,18 +362,30 @@ uint64_t sdk_base() {
     return base;
 }
 
-// The AudioRendererImpl behind an AudioRendererHandle: an sf object whose vtable pointer is that one, within two
-// pointer hops of the handle.
+// Finds the AudioRendererImpl behind an AudioRendererHandle: an sf object whose vtable matches either the static
+// legacy vtable offset, the dynamic vtable symbol, or whose slot +0x78 matches
+// _nn_sf_sync_ExecuteAudioRendererRendering (within two pointer hops of the handle).
 uint64_t find_renderer(uint64_t handle) {
-    uint64_t vptr = sdk_base() + kRendererVtable + 0x10;
+    uint64_t base = sdk_base();
+    static uint64_t dyn_vtable = find_symbol(
+        "_ZTVN2nn2sf6detail38ObjectImplFactoryWithStatefulAllocatorINS0_13InterfaceInfoINS_5audio6detail14IAudioRendererEE4_tABINS7_5_tO2NINS4_6server24AudioRendererManagerImpl17AudioRendererImplEE4typeES6_E4typeENS0_24StatefulAllocationPolicyINS0_16ExpHeapAllocatorEEEE6ObjectE");
+    static uint64_t sync_exec = find_symbol(
+        "_ZN2nn2sf13InterfaceInfoINS_5audio6detail14IAudioRendererEE4_tABINS5_5_tO2NINS2_6server24AudioRendererManagerImpl17AudioRendererImplEE4typeES4_E4type41_nn_sf_sync_ExecuteAudioRendererRenderingEv");
+    uint64_t vptr = dyn_vtable ? dyn_vtable + 0x10 : (base ? base + kRendererVtable + 0x10 : 0);
     auto valid = [](uint64_t p) { return p >= kModuleBase && p < kKernelBase + kKernelSize && (p & 7) == 0; };
+    auto match = [&](uint64_t obj) {
+        uint64_t vt = ld<uint64_t>(obj);
+        if (!valid(vt)) return false;
+        if (vptr && vt == vptr) return true;
+        return sync_exec && ld<uint64_t>(vt + 0x78) == sync_exec;
+    };
     for (uint64_t a = 0; a < 0x40; a += 8) {
         uint64_t p = ld<uint64_t>(handle + a);
         if (!valid(p)) continue;
-        if (ld<uint64_t>(p) == vptr) return p + 0x10;
+        if (match(p)) return p + 0x10;
         for (uint64_t b = 0; b < 0x40; b += 8) {
             uint64_t q = ld<uint64_t>(p + b);
-            if (valid(q) && ld<uint64_t>(q) == vptr) return q + 0x10;
+            if (valid(q) && match(q)) return q + 0x10;
         }
     }
     return 0;
@@ -602,12 +614,17 @@ void audio_render_thread(CPU& c) {
         }
         static uint64_t frames = 0, busy_ns = 0, last_rc = 0;
         uint64_t t0 = plat::monotonic_ns();
+        static uint64_t exec_fn = [] {
+            uint64_t sym = find_symbol(
+                "_ZN2nn5audio6server24AudioRendererManagerImpl17AudioRendererImpl29ExecuteAudioRendererRenderingEv");
+            return sym ? sym : sdk_base() + kExecuteRendering;
+        }();
         for (uint64_t impl : list) {
             uint64_t saved[31];
             std::memcpy(saved, c.x, sizeof saved);
             c.x[0] = impl;
             std::lock_guard lk(g_render_system);
-            call(c, sdk_base() + kExecuteRendering);
+            call(c, exec_fn);
             last_rc = c.x[0];
             std::memcpy(c.x, saved, sizeof saved);
             std::lock_guard pk(g_pace_lock);  // counted under the render lock (AudioRenderSystemUpdate)

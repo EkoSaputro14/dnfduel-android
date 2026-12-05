@@ -343,8 +343,20 @@ static uint32_t svc_wait_synchronization(CPU& c, uint64_t handles, int32_t count
     std::unique_lock lk(g_k);
     std::vector<std::shared_ptr<KObject>> objs;
     for (int i = 0; i < count; i++) {
-        auto o = handle_get(ld<uint32_t>(handles + 4 * i));
-        if (!o) return 0xE401;  // invalid handle
+        uint32_t h = ld<uint32_t>(handles + 4 * i);
+        auto o = handle_get(h);
+        if (!o) {
+            static int bad_logs = 0;
+            if (bad_logs++ < 12) {
+                log("WaitSync: invalid handle %#x (%d/%d) thr %x from %s (entry %s)",
+                    h, i, count, t_self ? t_self->handle : 0,
+                    describe(c.x[30]).c_str(),
+                    t_self ? describe(t_self->entry).c_str() : "?");
+            }
+            lk.unlock();
+            plat::sleep_ns(1'000'000);
+            return 0xE401;  // invalid handle
+        }
         objs.push_back(o);
     }
     auto ready = [&]() -> int {
