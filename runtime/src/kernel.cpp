@@ -542,14 +542,19 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
             c.x[1] = t->handle;
             static int n_logged = 0;
             if (g_trace || n_logged++ < 64) {
-                uint64_t real_fn = 0, real_arg = 0;
+                uint64_t real_fn = 0, real_arg = 0, vfn = 0;
                 if (c.x[2] && vm_query(c.x[2] + 0x68).state != kMemFree) {
                     real_fn = ld<uint64_t>(c.x[2] + 0x60);
                     real_arg = ld<uint64_t>(c.x[2] + 0x68);
+                    if (real_fn >= kModuleBase && real_fn < kKernelBase && vm_query(real_fn).state != kMemFree) {
+                        uint64_t vt = ld<uint64_t>(real_fn);
+                        if (vt >= kModuleBase && vt < kKernelBase && vm_query(vt).state != kMemFree)
+                            vfn = ld<uint64_t>(vt);
+                    }
                 }
-                log("CreateThread handle %x entry %s (fn %s arg %llx) prio %d from %s", t->handle,
-                    describe(t->entry).c_str(), describe(real_fn).c_str(), (unsigned long long)real_arg,
-                    int(c.x[4]), describe(c.x[30]).c_str());
+                log("CreateThread handle %x entry %s (fn %s vfn %s arg %s) prio %d from %s", t->handle,
+                    describe(t->entry).c_str(), describe(real_fn).c_str(), describe(vfn).c_str(),
+                    describe(real_arg).c_str(), int(c.x[4]), describe(c.x[30]).c_str());
             }
             break;
         }

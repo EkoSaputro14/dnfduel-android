@@ -692,6 +692,17 @@ void game::after_init() {
         // 3. Guard & diagnose FPakAsyncReadFileHandle::ReadRequest out-of-bounds block access at main+c6a8e8.
         g_real_pak_read_req = hook_function(main_mod->base + 0xc6a8e8ull, hle_pak_read_req);
         log("dnfduel: hooked main+c6a8e8 -> %llx", (unsigned long long)g_real_pak_read_req);
+
+        // 4. Diagnose FSwitchMediaPlayer::Open (main+1962878) when movies fail to open.
+        static uint64_t real_media_open = 0;
+        real_media_open = hook_function(main_mod->base + 0x1962878ull, +[](CPU& c) {
+            uint64_t self = c.x[0], caller = c.x[30];
+            call(c, real_media_open);
+            uint64_t sink = self ? ld<uint64_t>(self + 0x38) : 0;
+            uint32_t state = self ? ld<uint32_t>(self + 0x20) : 0;
+            log("dnfduel: MediaPlayer::Open -> %llu state=%u sink=%llx from %s",
+                (unsigned long long)(c.x[0] & 0xff), state, (unsigned long long)sink, describe(caller).c_str());
+        });
     }
 }
 
