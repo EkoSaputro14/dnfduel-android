@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -56,6 +57,58 @@ uint64_t g_real_open = 0, g_real_close = 0, g_real_read = 0, g_real_write = 0, g
          g_real_rename = 0, g_real_opendir = 0, g_real_readdir = 0, g_real_closedir = 0;
 uint64_t g_real_vabort = 0;
 uint64_t g_real_query_mem = 0, g_real_alloc_region = 0, g_real_set_heap = 0, g_real_alloc_block = 0;
+uint64_t g_real_pak_read_req = 0;
+
+void hle_pak_read_req(CPU& c) {
+    const uint64_t handle = c.x[0];
+    const int64_t offset = int64_t(c.x[1]);
+    const int64_t size = int64_t(c.x[2]);
+    if (handle) {
+        const uint64_t file_size = ld<uint64_t>(handle + 0x28);
+        const int32_t comp_num = ld<int32_t>(handle + 0x68);
+        const uint32_t block_size = ld<uint32_t>(handle + 0x70);
+        const uint64_t blocks_ptr = ld<uint64_t>(handle + 0xd0);
+        const int32_t blocks_num = ld<int32_t>(handle + 0xd8);
+        const int32_t m1 = ld<int32_t>(handle + 0x144);
+        const int32_t m2 = ld<int32_t>(handle + 0x148);
+        if (blocks_num > 0 && block_size > 0) {
+            const int64_t max_bytes = int64_t(blocks_num) * int64_t(block_size);
+            const int64_t eff_size = (size == 0x7fffffffffffffffLL) ? (int64_t(file_size) - offset) : size;
+            if (offset < 0 || eff_size < 0 || offset + eff_size > max_bytes) {
+                char pak_name[96] = "?";
+                const uint64_t pak = ld<uint64_t>(handle + 0x10);
+                if (pak) {
+                    const uint64_t ws = ld<uint64_t>(pak + 0x18);
+                    const int32_t wl = ld<int32_t>(pak + 0x20);
+                    if (ws && wl > 0) {
+                        int out_i = 0;
+                        const int n = wl < 95 ? wl : 95;
+                        for (int i = 0; i < n; ++i) {
+                            uint16_t ch = ld<uint16_t>(ws + uint64_t(i) * 2);
+                            if (!ch) break;
+                            pak_name[out_i++] = (ch < 128) ? char(ch) : '?';
+                        }
+                        pak_name[out_i] = 0;
+                    }
+                }
+                static std::atomic<int> logged{0};
+                if (logged.fetch_add(1) < 30) {
+                    log("dnfduel: pak ReadRequest OOB pak=%s off=%lld size=%lld file=%llu blk=%u comp=%d blocks=%d ptr=%llx m=%x:%x lr=%s",
+                        pak_name, (long long)offset, (long long)size, (unsigned long long)file_size,
+                        block_size, comp_num, blocks_num, (unsigned long long)blocks_ptr,
+                        m1, m2, describe(c.x[30]).c_str());
+                }
+                if (offset < 0 || offset >= max_bytes || eff_size <= 0) {
+                    c.x[1] = 0;
+                    c.x[2] = 0;
+                } else {
+                    c.x[2] = uint64_t(max_bytes - offset);
+                }
+            }
+        }
+    }
+    if (g_real_pak_read_req) call(c, g_real_pak_read_req);
+}
 
 void hle_query_mem(CPU& c) {
     uint64_t out = c.x[0];
@@ -635,6 +688,10 @@ void game::after_init() {
                 }
             }
         }
+
+        // 3. Guard & diagnose FPakAsyncReadFileHandle::ReadRequest out-of-bounds block access at main+c6a8e8.
+        g_real_pak_read_req = hook_function(main_mod->base + 0xc6a8e8ull, hle_pak_read_req);
+        log("dnfduel: hooked main+c6a8e8 -> %llx", (unsigned long long)g_real_pak_read_req);
     }
 }
 
