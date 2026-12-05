@@ -97,7 +97,11 @@ jobs:
           (cd "$OUT" && zip -q -9 base.apk classes.dex && zip -q -r -9 base.apk lib)
 
           "$BT/zipalign" -f -p 4 "$OUT/base.apk" "$OUT/aligned.apk"
-          keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          if [ -n "${{ secrets.DEBUG_KEYSTORE_B64 }}" ]; then
+            echo "${{ secrets.DEBUG_KEYSTORE_B64 }}" | base64 -d > debug.keystore
+          else
+            keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
           "$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android --out "$OUT/dnfduel.apk" "$OUT/aligned.apk"
           "$BT/apksigner" verify "$OUT/dnfduel.apk"
           ls -lh "$OUT/dnfduel.apk"

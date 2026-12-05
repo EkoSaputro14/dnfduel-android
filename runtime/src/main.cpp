@@ -245,9 +245,9 @@ void boot() {
         // The game's own build (game::kInfo.main_build_id; the P5R list this came with named P5R's builds only, so
         // every NieR dump was refused).
         if (have.compare(0, std::strlen(want), want) == 0) {
-            log("nier: main build %s recognized and supported", have.c_str());
+            log("%s: main build %s recognized and supported", game::kInfo.id, have.c_str());
         } else {
-            log("nier: main build %s (expected %s): continuing with signature-checked hooks", have.c_str(), want);
+            log("%s: main build %s (expected %s): continuing with signature-checked hooks", game::kInfo.id, have.c_str(), want);
         }
     }
 

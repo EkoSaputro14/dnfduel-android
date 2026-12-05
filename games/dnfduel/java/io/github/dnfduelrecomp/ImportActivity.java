@@ -54,10 +54,10 @@ public class ImportActivity extends Activity {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
         TextView note = new TextView(this);
-        note.setText(t("Solo hace falta una vez. Deja la app abierta hasta que termine: copia el juego con su "
-                        + "actualización (unos 2 GB) y traduce sus shaders, unos minutos.",
-                "This is needed only once. Keep the app open until it ends: it writes the game with its update (about "
-                        + "12 GB) and translates its shaders, a few minutes."));
+        note.setText(t("Solo hace falta una vez. Deja la app abierta hasta que termine: extrae los archivos del juego "
+                        + "y prepara la caché de shaders (los shaders UE4 se traducen al vuelo).",
+                "This is needed only once. Keep the app open until it finishes: it extracts the game files "
+                        + "and initializes the shader cache (UE4 shaders are translated on the fly)."));
         note.setTextColor(Color.rgb(200, 200, 200));
         note.setTextSize(15);
         note.setPadding(0, dp(8), 0, dp(20));
@@ -95,8 +95,10 @@ public class ImportActivity extends Activity {
         final String romfsDataPath = getIntent().getStringExtra(EXTRA_ROMFS_DATA);
         final String mainPath = getIntent().getStringExtra(EXTRA_MAIN);
         final boolean shadersOnly = romfsDataPath != null && mainPath != null;
-        final Uri base = shadersOnly ? null : Uri.parse(getIntent().getStringExtra(EXTRA_BASE));
-        final Uri update = shadersOnly ? null : Uri.parse(getIntent().getStringExtra(EXTRA_UPDATE));
+        final String baseStr = getIntent().getStringExtra(EXTRA_BASE);
+        final String updateStr = getIntent().getStringExtra(EXTRA_UPDATE);
+        final Uri base = (shadersOnly || baseStr == null || baseStr.isEmpty()) ? null : Uri.parse(baseStr);
+        final Uri update = (shadersOnly || updateStr == null || updateStr.isEmpty()) ? null : Uri.parse(updateStr);
         final String baseName = shadersOnly ? null : getIntent().getStringExtra(EXTRA_BASE_NAME);
         final String updateName = shadersOnly ? null : getIntent().getStringExtra(EXTRA_UPDATE_NAME);
         final File keys = shadersOnly ? null : Launcher.keysFile(this, "prod.keys");
@@ -117,8 +119,9 @@ public class ImportActivity extends Activity {
                         rc = Importer.runShaders(romfsDataPath, mainPath, data.getPath(), work.getPath(), jobs);
                     } else {
                         try (ParcelFileDescriptor b = getContentResolver().openFileDescriptor(base, "r");
-                             ParcelFileDescriptor u = getContentResolver().openFileDescriptor(update, "r")) {
-                            rc = Importer.run(b.getFd(), baseName, u.getFd(), updateName, keys.getPath(),
+                             ParcelFileDescriptor u = update != null ? getContentResolver().openFileDescriptor(update, "r") : null) {
+                            rc = Importer.run(b.getFd(), baseName, u != null ? u.getFd() : -1,
+                                    updateName != null ? updateName : "", keys.getPath(),
                                     titleKeys.exists() ? titleKeys.getPath() : "", data.getPath(), work.getPath(), jobs);
                         }
                     }

@@ -34,7 +34,7 @@ import java.util.zip.ZipOutputStream;
  * (as JKSV or Checkpoint export a Switch save, or PC saves like SlotData_0.dat), finds the folder that holds those files
  * wherever it sits inside, copies the current saves to user/save_backup_<date> first, then writes everything in that
  * folder over them (files it does not bring stay). Saves from PC (.dat files or saves with SteamID headers) are
- * automatically converted to Switch format. An export writes Download/NieR-saves-<date>.zip (the whole save folder),
+ * automatically converted to Switch format. An export writes Download/DNFDuel-saves-<date>.zip (the whole save folder),
  * which imports back as is.
  */
 final class SaveFiles {
@@ -330,7 +330,7 @@ final class SaveFiles {
         if (!hasFiles(saveDir())) return null;
         File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot make " + dir);
-        File out = new File(dir, "NieR-saves-" + stamp() + ".zip");
+        File out = new File(dir, "DNFDuel-saves-" + stamp() + ".zip");
         try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(out))) {
             zipTree(z, saveDir(), "save/");
         }

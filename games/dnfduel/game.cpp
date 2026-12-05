@@ -659,6 +659,7 @@ void game::after_init() {
             return true;
         };
 
+        bool sig1_ok = false, sig2_ok = false;
         // 1. Guard FViewInfo::SetupUniformBufferParameters ([GEngine+0x6e0]+0x78) against NULL,
         // falling back to GBlackTexture->TextureRHI (main+0x87c0fc0 -> +0x10).
         {
@@ -679,8 +680,10 @@ void game::after_init() {
                 w[9] = 0xd61f0200u;  // br x16
                 *reinterpret_cast<uint64_t*>(w + 10) = main_mod->base + 0xbbcbe0ull;
                 *reinterpret_cast<uint64_t*>(w + 12) = main_mod->base + 0x87c0fc0ull;
-                if (install_tramp(site, expected, cave, 64))
+                if (install_tramp(site, expected, cave, 64)) {
+                    sig1_ok = true;
                     log("dnfduel: patched null guard at main+bbcbd0 -> %p", cave);
+                }
                 else {
                     munmap(cave, 4096);
                     log("dnfduel: main+bbcbd0 signature mismatch");
@@ -707,13 +710,21 @@ void game::after_init() {
                 w[9] = 0xd61f0200u;  // br x16
                 *reinterpret_cast<uint64_t*>(w + 10) = main_mod->base + 0xbe54dcull;
                 *reinterpret_cast<uint64_t*>(w + 12) = main_mod->base + 0x87c0fc0ull;
-                if (install_tramp(site, expected, cave, 64))
+                if (install_tramp(site, expected, cave, 64)) {
+                    sig2_ok = true;
                     log("dnfduel: patched null guard at main+be54cc -> %p", cave);
+                }
                 else {
                     munmap(cave, 4096);
                     log("dnfduel: main+be54cc signature mismatch");
                 }
             }
+        }
+
+        if (!sig1_ok || !sig2_ok) {
+            log("dnfduel: skipping raw-offset hooks (expected main build %s; code signatures did not match)",
+                game::kInfo.main_build_id ? game::kInfo.main_build_id : "?");
+            return;
         }
 
         // 3. Guard & diagnose FPakAsyncReadFileHandle::ReadRequest out-of-bounds block access at main+c6a8e8.

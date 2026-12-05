@@ -259,9 +259,15 @@ bool translate_runtime(const uint8_t* code, uint32_t code_size, const uint8_t* c
     out_res = res_buf;
 
     plat::make_dirs(dir);
-    if (FILE* f = plat::fopen_utf8(dir + hash + ".spv", "wb")) {
-        std::fwrite(out_words.data(), 1, size_t(spv_len), f);
+    const std::string spv_final = dir + hash + ".spv";
+    const std::string spv_tmp = spv_final + ".tmp";
+    if (FILE* f = plat::fopen_utf8(spv_tmp, "wb")) {
+        const size_t written = std::fwrite(out_words.data(), 1, size_t(spv_len), f);
         std::fclose(f);
+        if (written == size_t(spv_len))
+            std::rename(spv_tmp.c_str(), spv_final.c_str());
+        else
+            std::remove(spv_tmp.c_str());
     }
     bool need_header = false;
     if (FILE* chk = plat::fopen_utf8(dir + "results.tsv", "rb")) {

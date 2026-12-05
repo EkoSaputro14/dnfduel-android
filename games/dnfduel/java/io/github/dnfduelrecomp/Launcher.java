@@ -46,7 +46,7 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * The home screen in front of the game (a NativeActivity, libnier.so): checks for the player's data in Internal
+ * The home screen in front of the game (a NativeActivity, libdnfduel.so): checks for the player's data in Internal
  * storage/DNF Duel (asking for all-files access), shows the options and writes them to that folder's config.txt,
  * whose NX_* lines the runtime turns into its switches (the other keys it reads as settings):
  *   game text   the language of the game's texts (language=auto, default: the device's; or en-US, es, fr, de, it, ja,
@@ -56,8 +56,6 @@ import java.util.Map;
  *   graphics    low (default), medium or high: textures one mip smaller (NX_LOD_BIAS=1), half a mip, or the game's own
  *   frame rate  30 (NX_FPS_CAP=30, default: runtime nvn_queue.cpp holds the present interval at 2) or 60
  *   shadows     on (NX_SHADOWS=1, default) or off (0: runtime nvn_draw.cpp skips the draws into shadow maps)
- *   minimum dynamic resolution  NX_NIER_MIN_SCALE: how low the game's dynamic resolution may take its 3D when the GPU
- *               is behind, 0.5, 0.6 (default), 0.7 or 0.8333 (the game's own floor; games/nier/game.cpp)
  *   bloom       experimental: on (NX_DISABLE_BLOOM=0, default) or off (1: runtime nvn_draw.cpp skips every draw into a
  *               colour target's smaller mip levels, which is where bloom and blur chains go, and maybe other effects)
  *   FPS counter off (default) or on (NX_SHOW_FPS)
@@ -230,7 +228,6 @@ public class Launcher extends Activity {
     // What the play button does first when the data is not ready: pick what is missing, then prepare.
     void nextStep() {
         if (!readable(gameUri(false))) pick(PICK_BASE, "*/*", false);
-        else if (!readable(gameUri(true))) pick(PICK_UPDATE, "*/*", false);
         else if (!hasKeys()) pick(PICK_KEYS, "*/*", true);
         else prepare();
     }
@@ -351,13 +348,9 @@ public class Launcher extends Activity {
         options.add(new Option("GRAPHICS", "Gráficos", "Graphics", new String[] {"low", "medium", "high"},
                 new String[] {"Bajos", "Medios", "Altos"}, new String[] {"Low", "Medium", "High"}, 0));
         options.add(new Option("NX_FPS_CAP", "Fotogramas por segundo", "Frame rate", new String[] {"30", "60"},
-                new String[] {"30 fps", "60 fps (experimental)"}, new String[] {"30 fps", "60 fps (experimental)"}, 0));
+                new String[] {"30 fps", "60 fps"}, new String[] {"30 fps", "60 fps"}, 1));
         options.add(new Option("NX_SHADOWS", "Sombras", "Shadows", new String[] {"0", "1"},
                 new String[] {"Desactivadas", "Activadas"}, new String[] {"Off", "On"}, 1));
-        options.add(new Option("NX_NIER_MIN_SCALE", "Resolución dinámica mínima", "Minimum dynamic resolution",
-                new String[] {"0.5", "0.6", "0.7", "0.8333"},
-                new String[] {"50 % (más fluido)", "60 %", "70 %", "83 % (la del juego)"},
-                new String[] {"50% (smoother)", "60%", "70%", "83% (the game's)"}, 1));
         // Experimental: the runtime's heuristic (draws into mip levels above 0) was made on P5R, so it may take other
         // effects with the bloom. Bloom stays on unless the player turns it off.
         options.add(new Option("NX_DISABLE_BLOOM", "Bloom (experimental)", "Bloom (experimental)",
@@ -411,7 +404,7 @@ public class Launcher extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("NieR:Automata");
+        title.setText("DNF Duel");
         title.setTextColor(PARCHMENT);
         title.setTextSize(30);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -429,7 +422,7 @@ public class Launcher extends Activity {
                 pick(PICK_BASE, "*/*", false);
             }
         });
-        addRow(root, t("Actualización 1.0.1 (.nsp)", "Update 1.0.1 (.nsp)"), t("Elegir", "Choose"), new View.OnClickListener() {
+        addRow(root, t("Actualización (.nsp, opcional)", "Update (.nsp, optional)"), t("Elegir", "Choose"), new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 pick(PICK_UPDATE, "*/*", false);
@@ -653,19 +646,16 @@ public class Launcher extends Activity {
                     "Choose your DNF Duel base game (.xci or .nsp, the US base game), then "
                             + "update 1.0.1 and your keys. The app prepares the game once (about 2 GB of storage)."));
             play.setText(t("Elegir el juego base", "Choose the base game"));
-        } else if (!dataReady() && !readable(gameUri(true))) {
-            status.setText(Lang.f("Juego base: %s. Falta la actualización 1.0.1 (.nsp, v131072).",
-                    "Base game: %s. Update 1.0.1 (.nsp, v131072) is missing.", gameName(false)));
-            play.setText(t("Elegir la actualización 1.0.1", "Choose update 1.0.1"));
         } else if (!dataReady() && !hasKeys()) {
             status.setText(t("Falta tu prod.keys (y title.keys si tu volcado lo necesita).",
                     "Your prod.keys (and title.keys, if your dump needs it) is missing."));
             play.setText(t("Elegir prod.keys", "Choose prod.keys"));
         } else if (!dataReady()) {
-            status.setText(Lang.f("Listo para preparar: %s + %s. Copia el juego con su actualización a Almacenamiento "
-                            + "interno/%s y traduce sus shaders, una sola vez.",
-                    "Ready to prepare: %s + %s. It writes the game with its update to Internal storage/%s and translates "
-                            + "its shaders, once.", gameName(false), gameName(true), DATA));
+            String upd = readable(gameUri(true)) ? (" + " + gameName(true)) : "";
+            status.setText(Lang.f("Listo para preparar: %s%s. Copia el juego a Almacenamiento "
+                            + "interno/%s (los shaders se traducen al vuelo).",
+                    "Ready to prepare: %s%s. It writes the game to Internal storage/%s "
+                            + "(shaders are translated on the fly).", gameName(false), upd, DATA));
             play.setText(t("Preparar el juego", "Prepare the game"));
         } else {
             status.setText(Lang.f("Datos listos: %s", "Data ready: %s", dataDir().getPath()));
@@ -1053,7 +1043,7 @@ public class Launcher extends Activity {
         if (dir == null || !dir.isDirectory() || depth > 2) return;
         String name = dir.getName().toLowerCase(Locale.ROOT);
         if (out[0] == null && new File(dir, "main").isFile() && new File(dir, "sdk").isFile()) out[0] = dir;
-        if (out[1] == null && new File(dir, "Data/globalgamemanagers").isFile()) out[1] = dir;
+        if (out[1] == null && new File(dir, "RED/Content/Paks/pakchunk0-Switch.pak").isFile()) out[1] = dir;
         if (out[2] == null && ((name.contains("dlc") || name.equals("aoc")) && dir.listFiles() != null
                 && dir.listFiles().length > 0 || new File(dir, "data500.cpk").isFile())) {
             out[2] = dir;
@@ -1077,8 +1067,8 @@ public class Launcher extends Activity {
         scanExtractedDir(picked, 0, found);
         if (found[0] == null && found[1] == null && found[2] == null) {
             tell(t("Sin archivos válidos", "No game files found"),
-                    t("Elige la carpeta que contiene exefs (main, sdk), romfs (Data/globalgamemanagers) o dlc_romfs.",
-                            "Pick the folder containing exefs (main, sdk), romfs (Data/globalgamemanagers), or dlc_romfs."));
+                    t("Elige la carpeta que contiene exefs (main, sdk), romfs (RED/Content/Paks/pakchunk0-Switch.pak) o dlc_romfs.",
+                            "Pick the folder containing exefs (main, sdk), romfs (RED/Content/Paks/pakchunk0-Switch.pak), or dlc_romfs."));
             return;
         }
         File data = dataDir();
@@ -1108,12 +1098,12 @@ public class Launcher extends Activity {
         refresh();
         File exefsDir = customDir("exefs", "exefs");
         File romfsDir = customDir("romfs", "extract/romfs");
-        File romfsData = new File(romfsDir, "Data");
+        File romfsPak = new File(romfsDir, "RED/Content/Paks/pakchunk0-Switch.pak");
         File mainFile = new File(exefsDir, "main");
         File spirvTsv = new File(data, "spirv/results.tsv");
-        if (!spirvTsv.canRead() && new File(romfsData, "globalgamemanagers").canRead() && mainFile.canRead()) {
+        if (!spirvTsv.canRead() && romfsPak.canRead() && mainFile.canRead()) {
             Intent i = new Intent(this, ImportActivity.class);
-            i.putExtra(ImportActivity.EXTRA_ROMFS_DATA, romfsData.getAbsolutePath());
+            i.putExtra(ImportActivity.EXTRA_ROMFS_DATA, romfsDir.getAbsolutePath());
             i.putExtra(ImportActivity.EXTRA_MAIN, mainFile.getAbsolutePath());
             startActivityForResult(i, PREPARE);
             return;
