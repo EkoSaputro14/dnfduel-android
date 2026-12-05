@@ -83,9 +83,15 @@ Layout compute(CPU& c, uint64_t builder) {
     // A cube map's six faces are layers its builder's depth does not count (nvnTextureBuilderSetSize2D); the SDK
     // driver sizes six. With one, NieR's environment cube maps were refused at upload (storage for one face, the
     // layout needing six) and stayed empty: the flight units and the enemies, lit by them, came out black.
-    if (driver(c, "nvnTextureBuilderGetTarget", {builder}) == 8 && depth < 6) depth = 6;  // NVN_TEXTURE_TARGET_CUBEMAP
+    uint32_t target = uint32_t(driver(c, "nvnTextureBuilderGetTarget", {builder}));
+    if (target == 8 && depth < 6) depth = 6;  // NVN_TEXTURE_TARGET_CUBEMAP
     FormatInfo f = format_info(format);
     Layout l;
+    if (target == 10) {  // NVN_TEXTURE_TARGET_BUFFER: tightly packed 1D linear texel array
+        l.size = uint64_t(width) * f.bytes;
+        l.alignment = std::max<uint64_t>(f.bytes, 16);
+        return l;
+    }
     if (stride) {  // linear (pitch) texture
         l.size = uint64_t(stride) * div_up(height, f.block_h) * depth;
         l.alignment = 0x100;

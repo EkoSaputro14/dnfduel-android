@@ -94,7 +94,6 @@ void hle_pak_read_req(CPU& c) {
     const int64_t offset = int64_t(c.x[1]);
     const int64_t size = int64_t(c.x[2]);
     if (handle) {
-        const uint64_t f08 = ld<uint64_t>(handle + 0x08);
         const uint64_t f10 = ld<uint64_t>(handle + 0x10);
         const uint64_t f18 = ld<uint64_t>(handle + 0x18);
         const uint64_t f20 = ld<uint64_t>(handle + 0x20);
@@ -105,23 +104,40 @@ void hle_pak_read_req(CPU& c) {
         const int32_t blocks_num = ld<int32_t>(handle + 0xd8);
         const int32_t m1 = ld<int32_t>(handle + 0x144);
         const int32_t m2 = ld<int32_t>(handle + 0x148);
-        const uint32_t none_idx = g_main_base ? ld<uint32_t>(g_main_base + 0x805bb40ull) : 0x2d0u;
-        const bool is_compressed = !(m1 == int32_t(none_idx) && m2 == 0);
+        const uint32_t none_idx = g_main_base ? ld<uint32_t>(g_main_base + 0x805bb40ull) : 0u;
+        const bool is_none = (m2 == 0) && (m1 == int32_t(none_idx) || m1 == 0);
+        const bool is_compressed = !is_none;
         // Uncompressed requests branch to 0xc6b20c and never index blocks[]; clamping them zeroed asset reads.
         if (is_compressed && blocks_num > 0 && block_size > 0) {
             const int64_t max_bytes = int64_t(blocks_num) * int64_t(block_size);
             const int64_t eff_size = (size == 0x7fffffffffffffffLL) ? (int64_t(file_size) - offset) : size;
             if (offset < 0 || eff_size < 0 || offset + eff_size > max_bytes) {
-                std::string pak_name = read_utf16(f10);
-                if (pak_name.empty()) pak_name = read_utf16(f08);
+                auto read_fstring = [&](uint64_t addr) -> std::string {
+                    if (addr < 0x4000000000ull || addr >= 0x8000000000ull || (addr & 7)) return {};
+                    uint64_t data = ld<uint64_t>(addr);
+                    int32_t num = ld<int32_t>(addr + 8);
+                    int32_t cap = ld<int32_t>(addr + 12);
+                    if (num <= 1 || num > 260 || cap < num || cap > 4096) return {};
+                    std::string s = read_utf16(data, num - 1);
+                    return (s.size() >= 3) ? s : std::string{};
+                };
+                // FPakFile::PakFilename sits at pak + 0x18 (FString); also scan handle for any asset path FString.
+                std::string pak_name = read_fstring(f10 + 0x18);
+                if (pak_name.empty()) pak_name = read_fstring(f10 + 0x10);
                 if (pak_name.empty()) pak_name = "?";
+                std::string asset_name;
+                for (uint64_t o = 0x10; o <= 0x130 && asset_name.empty(); o += 8) {
+                    std::string s = read_fstring(handle + o);
+                    if (s.find('/') != std::string::npos || s.find('.') != std::string::npos) asset_name = s;
+                }
+                const uint64_t b0s = blocks_ptr ? ld<uint64_t>(blocks_ptr) : 0;
+                const uint64_t b0e = blocks_ptr ? ld<uint64_t>(blocks_ptr + 8) : 0;
                 static std::atomic<int> logged{0};
                 if (logged.fetch_add(1) < 25) {
-                    log("dnfduel: pak ReadRequest OOB pak=%s none=%x off=%lld size=%lld file=%llu base=%llx:%llx h=%llx:%llx blk=%u comp=%d blocks=%d ptr=%llx m=%x:%x lr=%s",
-                        pak_name.c_str(), none_idx, (long long)offset, (long long)size,
+                    log("dnfduel: pak ReadRequest OOB pak='%s' asset='%s' none=%x off=%lld size=%lld file=%llu base=%llx:%llx blk=%u comp=%d blocks=%d b0=%llx..%llx m=%x:%x lr=%s",
+                        pak_name.c_str(), asset_name.c_str(), none_idx, (long long)offset, (long long)size,
                         (unsigned long long)file_size, (unsigned long long)f18, (unsigned long long)f20,
-                        (unsigned long long)f08, (unsigned long long)f10,
-                        block_size, comp_num, blocks_num, (unsigned long long)blocks_ptr,
+                        block_size, comp_num, blocks_num, (unsigned long long)b0s, (unsigned long long)b0e,
                         m1, m2, describe(c.x[30]).c_str());
                 }
                 if (offset < 0 || offset >= max_bytes || eff_size <= 0) {

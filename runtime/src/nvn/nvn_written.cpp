@@ -133,7 +133,8 @@ uint64_t bind_align() {
         VkPhysicalDeviceProperties props{};
         p_vkGetPhysicalDeviceProperties(vk_physical(), &props);
         return std::max<uint64_t>({props.limits.minStorageBufferOffsetAlignment,
-                                   props.limits.minUniformBufferOffsetAlignment, 16});
+                                   props.limits.minUniformBufferOffsetAlignment,
+                                   props.limits.minTexelBufferOffsetAlignment, 16});
     }();
     return a;
 }

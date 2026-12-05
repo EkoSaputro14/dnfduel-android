@@ -67,7 +67,7 @@ VkImageView dummy_view(VkCommandBuffer cb, const ImageShape& shape) {
     return d.view;
 }
 
-static VkFormat texel_buffer_format(const ImageShape& shape) {
+VkFormat texel_buffer_format(const ImageShape& shape) {
     switch (shape.format) {
         case 1: return VK_FORMAT_R32G32B32A32_SFLOAT;   // Rgba32f
         case 2: return VK_FORMAT_R16G16B16A16_SFLOAT;   // Rgba16f
