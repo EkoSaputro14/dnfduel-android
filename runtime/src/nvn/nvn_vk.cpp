@@ -272,6 +272,11 @@ bool init() {
         g_features.depthClamp, g_features.depthBiasClamp, g_features.depthBounds, g_depth_clip_control,
         has_extension(dext, "VK_EXT_depth_clip_control") ? 1u : 0u);
     log("nvn/vk: portability: format reinterpretation %u, format swizzle %u", fport.fields[2], fport.fields[3]);
+    log("nvn/vk: storage/texel caps: fragStores %u, vertStores %u, imgReadNoFmt %u, imgWriteNoFmt %u, imgExtFmt %u, maxTexel %u, texelAlign %llu",
+        g_features.fragmentStoresAndAtomics, g_features.vertexPipelineStoresAndAtomics,
+        g_features.shaderStorageImageReadWithoutFormat, g_features.shaderStorageImageWriteWithoutFormat,
+        g_features.shaderStorageImageExtendedFormats, props.limits.maxTexelBufferElements,
+        (unsigned long long)props.limits.minTexelBufferOffsetAlignment);
     log_device_caps(g_physical, dext);  // nvn_caps.cpp
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};

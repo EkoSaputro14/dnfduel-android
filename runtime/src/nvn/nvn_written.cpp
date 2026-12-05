@@ -361,6 +361,19 @@ bool written_overlaps(const uint8_t* p, uint64_t size) {
     return p && size && !g_regions.empty() && !overlapping(p, size).empty();
 }
 
+bool written_has_pending(const uint8_t* p, uint64_t size) {
+    if (written_overlaps(p, size)) return true;
+    if (!p || !size || g_carries.empty()) return false;
+    auto it = g_carries.upper_bound(p);
+    if (it != g_carries.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second.size > p && frame_write_back_pending(prev->first, prev->second.size)) return true;
+    }
+    for (; it != g_carries.end() && it->first < p + size; ++it)
+        if (frame_write_back_pending(it->first, it->second.size)) return true;
+    return false;
+}
+
 // The parts of [p, p + size) inside regions of this submit, in address order, and whether they cover all of it.
 static bool region_parts(const uint8_t* p, uint64_t size, std::vector<It>& regs) {
     regs = overlapping(p, size);

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <tuple>
 
@@ -327,31 +328,82 @@ bool texel_format_ok(VkFormat fmt, bool storage) {
     return (it->second & need) != 0;
 }
 
+bool texel_format_matches_component(VkFormat fmt, ScalarType comp) {
+    if (fmt == VK_FORMAT_UNDEFINED) return false;
+    bool is_uint = false, is_sint = false;
+    switch (fmt) {
+        case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8_UINT:
+        case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT:
+        case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+            is_uint = true;
+            break;
+        case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8_SINT:
+        case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32A32_SINT:
+            is_sint = true;
+            break;
+        default:
+            break;
+    }
+    if (comp == ScalarType::Uint) return is_uint;
+    if (comp == ScalarType::Sint) return is_sint;
+    return !is_uint && !is_sint;
+}
+
 VkFormat resolve_texel_format(uint32_t nvn_fmt, const ImageShape& shape, bool storage) {
     VkFormat from_shape = texel_buffer_format(shape);
     VkFormat from_nvn = nvn_fmt ? vk_format(nvn_fmt) : VK_FORMAT_UNDEFINED;
-    // Storage texel buffers in SPIR-V carry an explicit ImageFormat that Vulkan requires the view to match.
-    VkFormat primary = (storage && shape.format != 0) ? from_shape : (from_nvn != VK_FORMAT_UNDEFINED ? from_nvn : from_shape);
-    VkFormat fallback = (primary == from_shape) ? from_nvn : from_shape;
-    if (texel_format_ok(primary, storage)) return primary;
-    if (texel_format_ok(fallback, storage)) return fallback;
-    return from_shape;
+    if (storage && shape.format != 0) {
+        // Storage texel buffers in SPIR-V carry an explicit ImageFormat that Vulkan requires the view to match.
+        return texel_format_ok(from_shape, true) ? from_shape : VK_FORMAT_UNDEFINED;
+    }
+    if (from_nvn != VK_FORMAT_UNDEFINED && texel_format_matches_component(from_nvn, shape.component) &&
+        texel_format_ok(from_nvn, storage))
+        return from_nvn;
+    if (texel_format_ok(from_shape, storage)) return from_shape;
+    return VK_FORMAT_UNDEFINED;
+}
+
+uint64_t texel_bytes_for(const Texture* tex, uint32_t tb, uint32_t max_elements) {
+    if (!tex || !tex->memory || !tb) return 0;
+    if (tex->target != 10) {
+        static std::set<std::pair<uint32_t, uint32_t>> non_buf;
+        if (non_buf.size() < 16 && non_buf.insert({tex->target, tex->format}).second)
+            log("nvn: texel_view ignored non-buffer texture tgt=%u %ux%u fmt=%#x",
+                tex->target, tex->width, tex->height, tex->format);
+        return 0;
+    }
+    uint64_t bytes = uint64_t(std::max(1u, tex->width)) * tb;
+    if (tex->storage_size > 0) bytes = std::min(bytes, tex->storage_size);
+    if (const auto* pool = get<MemoryPool>(tex->pool)) {
+        if (tex->offset >= pool->size) return 0;
+        bytes = std::min(bytes, pool->size - tex->offset);
+    }
+    const uint64_t max_bytes = uint64_t(std::max<uint32_t>(1u, max_elements)) * tb;
+    return (std::min(bytes, max_bytes) / tb) * tb;
 }
 
 VkBufferView texel_view_for(VkCommandBuffer cb, uint64_t texture, const ViewInfo* view, const ImageShape& shape,
-                            bool write_back) {
+                            bool is_storage, bool write_back) {
+    if (is_storage && shape.format == 0 && !vk_features().shaderStorageImageWriteWithoutFormat &&
+        !vk_features().shaderStorageImageReadWithoutFormat)
+        return dummy_texel_view(shape);
     Texture* tex = texture ? get<Texture>(texture) : nullptr;
     if (!tex || !tex->memory) return dummy_texel_view(shape);
     const uint32_t nvn_fmt = (view && view->format) ? view->format : tex->format;
-    const VkFormat fmt = resolve_texel_format(nvn_fmt, shape, write_back);
+    const VkFormat fmt = resolve_texel_format(nvn_fmt, shape, is_storage);
+    if (fmt == VK_FORMAT_UNDEFINED) {
+        static std::set<std::tuple<uint32_t, uint32_t, int, bool>> bad_fmt;
+        if (bad_fmt.size() < 16 && bad_fmt.insert({nvn_fmt, shape.format, int(shape.component), is_storage}).second)
+            log("nvn: texel_view unsupported fmt nvn=%#x shape_fmt=%u comp=%d storage=%d: dummy",
+                nvn_fmt, shape.format, int(shape.component), int(is_storage));
+        return dummy_texel_view(shape);
+    }
     const uint32_t tb = std::max(1u, vk_block_bytes(fmt));
     const VkPhysicalDeviceLimits& lim = texel_limits();
-    uint64_t bytes = uint64_t(std::max(1u, tex->width)) * tb;
-    if (const auto* pool = get<MemoryPool>(tex->pool)) {
-        if (tex->offset < pool->size) bytes = std::min(bytes, pool->size - tex->offset);
-    }
-    const uint64_t max_bytes = uint64_t(std::max<uint32_t>(1u, lim.maxTexelBufferElements)) * tb;
-    bytes = (std::min(bytes, max_bytes) / tb) * tb;
+    const uint64_t bytes = texel_bytes_for(tex, tb, lim.maxTexelBufferElements);
     if (!bytes) return dummy_texel_view(shape);
     const uint64_t min_sz = write_back ? std::max<uint64_t>(bytes, 64) : bytes;
     VkDescriptorBufferInfo info = buffer_of(cb, reinterpret_cast<const uint8_t*>(tex->memory), bytes, min_sz, write_back);
@@ -372,15 +424,16 @@ VkBufferView texel_view_for(VkCommandBuffer cb, uint64_t texture, const ViewInfo
         if (err_logs.fetch_add(1) < 8)
             log("nvn: vkCreateBufferView failed (%d) tex=%llx fmt=%d (nvn=%#x) off=%llu range=%llu storage=%d",
                 int(res), (unsigned long long)texture, int(fmt), nvn_fmt, (unsigned long long)info.offset,
-                (unsigned long long)range, int(write_back));
+                (unsigned long long)range, int(is_storage));
         return dummy_texel_view(shape);
     }
     defer_buffer_view(bv);
     g_texel_views.emplace(key, bv);
-    static std::atomic<int> ok_logs{0};
-    if (ok_logs.fetch_add(1) < 12)
-        log("nvn: texel_view[%s] tex=%llx %ux1 nvn=%#x vk=%d bytes=%llu (pool_sz=%llu)",
-            write_back ? "storage" : "uniform", (unsigned long long)texture, tex->width, nvn_fmt, int(fmt),
+    static std::set<std::tuple<uint64_t, int, uint64_t, bool, bool>> seen_views;
+    if (seen_views.size() < 64 && seen_views.insert({texture, int(fmt), range, is_storage, write_back}).second)
+        log("nvn: texel_view[%s%s] tex=%llx %ux1 nvn=%#x vk=%d bytes=%llu (pool_sz=%llu)",
+            is_storage ? "storage" : "uniform", (is_storage && !write_back) ? ":ro" : "",
+            (unsigned long long)texture, tex->width, nvn_fmt, int(fmt),
             (unsigned long long)range, (unsigned long long)tex->storage_size);
     return bv;
 }
@@ -556,15 +609,43 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         return s->stage == ShaderStage::Compute &&
                (all_write_backs() || (b.binding < 64 && written_storage_bindings(s) >> b.binding & 1));
     };
+    auto set3_texture = [&](const ShaderInfo* s, const DescriptorBinding& b, ViewInfo& view, uint64_t* out_handle = nullptr) {
+        int st = api_stage(s->stage);
+        uint64_t handle = 0;
+        if (b.nvn.source == NvnSource::ImageBinding && b.nvn.index >= 0 && b.nvn.index < 16)
+            handle = g_state.images[st][b.nvn.index];
+        else if (b.nvn.source == NvnSource::HandleInUniform || b.nvn.source == NvnSource::PackedHandle)
+            handle = bank_word(st, b.nvn.bank, b.nvn.word);
+        if (out_handle) *out_handle = handle;
+        uint64_t texture = 0;
+        SamplerInfo si;
+        if (handle) texture_for(handle & 0xFFFFF, texture, si, &view);
+        return texture;
+    };
     // The written ranges first (nvn_written.cpp): two bindings of one dispatch that meet get one copy, and bindings
     // that read what the dispatch writes see it, as on the GPU.
     for (const ShaderInfo* s : shaders)
         for (const DescriptorBinding& b : s->refl.bindings) {
-            const uint8_t* p;
-            uint64_t size;
-            if (b.set < 2 && b.nvn.source == NvnSource::StorageBuffer && storage(s, b, api_stage(s->stage), p, size) &&
-                p && size && !written_separate())
-                written_bind(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, 0x10000));
+            if (written_separate()) continue;
+            if (b.set < 2 && b.nvn.source == NvnSource::StorageBuffer) {
+                const uint8_t* p;
+                uint64_t size;
+                if (storage(s, b, api_stage(s->stage), p, size) && p && size)
+                    written_bind(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, 0x10000));
+            } else if (b.set == 3 && b.type == DescriptorType::StorageTexelBuffer && s->stage == ShaderStage::Compute &&
+                       (b.image.format != 0 || vk_features().shaderStorageImageWriteWithoutFormat ||
+                        vk_features().shaderStorageImageReadWithoutFormat)) {
+                ViewInfo view;
+                uint64_t texture = set3_texture(s, b, view);
+                Texture* tex = texture ? get<Texture>(texture) : nullptr;
+                const uint32_t nvn_fmt = (tex && view.format) ? view.format : (tex ? tex->format : 0);
+                const VkFormat fmt = tex ? resolve_texel_format(nvn_fmt, b.image, true) : VK_FORMAT_UNDEFINED;
+                if (fmt != VK_FORMAT_UNDEFINED) {
+                    const uint32_t tb = std::max(1u, vk_block_bytes(fmt));
+                    if (uint64_t bytes = texel_bytes_for(tex, tb, texel_limits().maxTexelBufferElements))
+                        written_bind(cb, reinterpret_cast<const uint8_t*>(tex->memory), bytes, std::max<uint64_t>(bytes, 64));
+                }
+            }
         }
     for (const ShaderInfo* s : shaders) {
         int st = api_stage(s->stage);
@@ -657,7 +738,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         auto [s, b] = t.bindings[k];
         const ResolvedTexture r = k < t.resolved.size() ? t.resolved[k] : ResolvedTexture{};
         if (b->type == DescriptorType::UniformTexelBuffer) {
-            VkBufferView bv = texel_view_for(cb, r.texture, r.texture ? &r.view : nullptr, b->image, false);
+            VkBufferView bv = texel_view_for(cb, r.texture, r.texture ? &r.view : nullptr, b->image, false, false);
             push_texel_write(2, b->binding, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, bv);
             continue;
         }
@@ -676,20 +757,21 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         writes.push_back(w);
     }
     for (const ShaderInfo* s : shaders) {
-        int st = api_stage(s->stage);
         for (const DescriptorBinding& b : s->refl.bindings) {
             if (b.set != 3) continue;
             uint64_t handle = 0;
-            if (b.nvn.source == NvnSource::ImageBinding && b.nvn.index >= 0 && b.nvn.index < 16)
-                handle = g_state.images[st][b.nvn.index];
-            else if (b.nvn.source == NvnSource::HandleInUniform || b.nvn.source == NvnSource::PackedHandle)
-                handle = bank_word(st, b.nvn.bank, b.nvn.word);
-            uint64_t texture = 0;
-            SamplerInfo si;
             ViewInfo view;
-            if (handle) texture_for(handle & 0xFFFFF, texture, si, &view);
+            uint64_t texture = set3_texture(s, b, view, &handle);
+            if (b.nvn.source == NvnSource::HandleInUniform || b.nvn.source == NvnSource::PackedHandle) {
+                static std::set<std::tuple<std::string, uint32_t, int, uint64_t>> seen_h;
+                if (seen_h.size() < 32 && seen_h.insert({s->hash, b.binding, int(b.type), texture}).second)
+                    log("nvn: set3 uniform handle shader=%s stage=%d b=%u type=%d bank=%d word=%d h=%llx tex=%llx",
+                        s->hash.c_str(), int(s->stage), b.binding, int(b.type), b.nvn.bank, b.nvn.word,
+                        (unsigned long long)handle, (unsigned long long)texture);
+            }
             if (b.type == DescriptorType::StorageTexelBuffer) {
-                VkBufferView bv = texel_view_for(cb, texture, texture ? &view : nullptr, b.image, true);
+                const bool write_back = (s->stage == ShaderStage::Compute);
+                VkBufferView bv = texel_view_for(cb, texture, texture ? &view : nullptr, b.image, true, write_back);
                 push_texel_write(3, b.binding, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, bv);
                 continue;
             }
@@ -818,8 +900,12 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
         if (b->type == DescriptorType::UniformTexelBuffer) {
             // Buffer textures (NVN_TEXTURE_TARGET_BUFFER) bind a VkBufferView, not a VkImage: skip sampled_ready().
             if (Texture* tex = texture ? get<Texture>(texture) : nullptr) {
-                const uint64_t sz = tex->storage_size ? tex->storage_size : uint64_t(std::max(1u, tex->width)) * 4;
-                if (tex->memory && written_overlaps(reinterpret_cast<const uint8_t*>(tex->memory), sz)) out |= kNeedBreak;
+                if (tex->target == 10 && tex->memory) {
+                    const VkFormat fmt = resolve_texel_format(r.view.format ? r.view.format : tex->format, b->image, false);
+                    const uint32_t tb = std::max(1u, vk_block_bytes(fmt));
+                    uint64_t sz = tex->storage_size ? tex->storage_size : uint64_t(std::max(1u, tex->width)) * tb;
+                    if (written_has_pending(reinterpret_cast<const uint8_t*>(tex->memory), sz)) out |= kNeedBreak;
+                }
             }
             continue;
         }

@@ -107,6 +107,13 @@ int32_t hud_quarters() {
 GpuImage* image_of(uint64_t guest) {
     Texture* t = get<Texture>(guest);
     if (!t) return nullptr;
+    if (t->target == 10) {
+        static int buf_logs = 0;
+        if (buf_logs++ < 8)
+            log("nvn/vk: image_of ignored buffer texture %llx (width=%u fmt=%#x)",
+                (unsigned long long)guest, t->width, t->format);
+        return nullptr;
+    }
     if (t->image) return t->image.get();
     uint32_t swizzle = uint32_t(t->swizzle[0]) | uint32_t(t->swizzle[1]) << 8 | uint32_t(t->swizzle[2]) << 16 |
                   uint32_t(t->swizzle[3]) << 24;

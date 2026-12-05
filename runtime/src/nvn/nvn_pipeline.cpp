@@ -1204,18 +1204,40 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgramLayout& layout) {
     return p;
 }
 
+static bool storage_format_ok(VkFormat fmt) {
+    if (fmt == VK_FORMAT_UNDEFINED) return false;
+    static std::map<VkFormat, bool> cache;
+    auto it = cache.find(fmt);
+    if (it != cache.end()) return it->second;
+    VkFormatProperties fp{};
+    p_vkGetPhysicalDeviceFormatProperties(vk_physical(), fmt, &fp);
+    return cache.emplace(fmt, (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0).first->second;
+}
+
 VkImageView storage_view(VkCommandBuffer cb, uint64_t texture, const ImageShape& shape, const ViewInfo* view) {
-    GpuImage* img = texture ? ensure_contents(cb, texture) : nullptr;
+    const bool no_fmt_ok = shape.format != 0 || vk_features().shaderStorageImageWriteWithoutFormat ||
+                           vk_features().shaderStorageImageReadWithoutFormat;
+    GpuImage* img = (texture && no_fmt_ok) ? ensure_contents(cb, texture) : nullptr;
     if (img && img->storage) {
         transition(cb, *img, VK_IMAGE_LAYOUT_GENERAL);
         img->rendered = true;  // the shader may write it
         ViewInfo v = view ? *view : ViewInfo{};
         v.levels = 1, v.swizzle = 0;  // storage views: one level, identity
-        if (VkImageView iv = view_of(*img, view_type(shape), v)) return iv;
+        if (v.format && !storage_format_ok(view_format(*img, v.format))) v.format = 0;
+        if (VkImageView iv = view_of(*img, view_type(shape), v)) {
+            static std::set<std::tuple<uint64_t, uint32_t, uint32_t>> seen;
+            if (seen.size() < 32 && seen.insert({texture, img->nvn_format, shape.format}).second)
+                log("nvn: storage_view tex=%llx %ux%u nvn=%#x vk=%d shape_fmt=%u",
+                    (unsigned long long)texture, img->width, img->height, img->nvn_format,
+                    int(view_format(*img, v.format)), shape.format);
+            return iv;
+        }
     }
-    if (img && !img->storage) {
+    if ((img && !img->storage) || (texture && !no_fmt_ok)) {
         static uint64_t n = 0;
-        if (n++ % 1000 == 0) log("nvn/vk: storage view of an image made without STORAGE (%llu so far): the dummy", (unsigned long long)n);
+        if (n++ % 1000 == 0)
+            log("nvn/vk: storage view dummy (%llu so far, tex=%llx no_fmt_ok=%d img_storage=%d)",
+                (unsigned long long)n, (unsigned long long)texture, int(no_fmt_ok), img ? int(img->storage) : -1);
     }
     static std::map<VkImageViewType, GpuImage> dummies;
     VkImageViewType type = view_type(shape);
