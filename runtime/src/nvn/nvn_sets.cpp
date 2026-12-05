@@ -503,6 +503,8 @@ void texture_for(uint64_t handle, uint64_t& texture, SamplerInfo& sampler, ViewI
 // gather_textures left them), storage images (set 3). Records uploads and layout changes, so it runs outside render
 // passes when textures or images need them. A set is allocated when its first binding is written: the sets no stage
 // declares anything in (usually two of the four) are neither allocated nor bound.
+static uint32_t bank_word(int st, int bank, int word);
+
 void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shaders, const ProgramLayout& layout) {
     Descriptors& d = g_sets;
     if (draw_slow(kSlowScratch))
