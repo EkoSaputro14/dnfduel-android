@@ -693,15 +693,52 @@ void game::after_init() {
         g_real_pak_read_req = hook_function(main_mod->base + 0xc6a8e8ull, hle_pak_read_req);
         log("dnfduel: hooked main+c6a8e8 -> %llx", (unsigned long long)g_real_pak_read_req);
 
-        // 4. Diagnose FSwitchMediaPlayer::Open (main+1962878) when movies fail to open.
-        static uint64_t real_media_open = 0;
+        // 4. Unblock FSwitchMediaPlayer::Open (main+1962878) when movies cannot open: signal MediaOpened ->
+        // PlaybackEndReached on TickFetch (main+1700f08) so UE4 transitions past pre-rendered intro movies.
+        static uint64_t real_media_open = 0, real_media_tick = 0;
+        static uint64_t g_stub_player = 0;
+        static int g_stub_ticks = 0;
+        static auto emit_media_event = +[](CPU& c, uint64_t sink, uint32_t ev) {
+            if (!sink) return;
+            uint64_t vt = ld<uint64_t>(sink);
+            uint64_t fn = vt ? ld<uint64_t>(vt) : 0;
+            if (!fn) return;
+            c.x[0] = sink;
+            c.x[1] = ev;
+            call(c, fn);
+        };
         real_media_open = hook_function(main_mod->base + 0x1962878ull, +[](CPU& c) {
             uint64_t self = c.x[0], caller = c.x[30];
             call(c, real_media_open);
+            uint64_t ok = c.x[0] & 0xff;
             uint64_t sink = self ? ld<uint64_t>(self + 0x38) : 0;
             uint32_t state = self ? ld<uint32_t>(self + 0x20) : 0;
             log("dnfduel: MediaPlayer::Open -> %llu state=%u sink=%llx from %s",
-                (unsigned long long)(c.x[0] & 0xff), state, (unsigned long long)sink, describe(caller).c_str());
+                (unsigned long long)ok, state, (unsigned long long)sink, describe(caller).c_str());
+            if (!ok && self && sink) {
+                g_stub_player = self;
+                g_stub_ticks = 0;
+                st<uint32_t>(self + 0x20, 5);  // Ready/Stopped
+                emit_media_event(c, sink, 9);   // TracksChanged
+                emit_media_event(c, sink, 3);   // MediaOpened
+                c.x[0] = 1;
+            }
+        });
+        real_media_tick = hook_function(main_mod->base + 0x1700f08ull, +[](CPU& c) {
+            uint64_t self = c.x[0];
+            if (self && self == g_stub_player) {
+                uint32_t state = ld<uint32_t>(self + 0x20);
+                uint64_t sink = ld<uint64_t>(self + 0x38);
+                if (++g_stub_ticks >= 3 || state == 3) {
+                    log("dnfduel: MediaPlayer::TickFetch (%d) state=%u -> emitting EndReached", g_stub_ticks, state);
+                    st<uint32_t>(self + 0x20, 5);
+                    emit_media_event(c, sink, 5);  // PlaybackEndReached
+                    emit_media_event(c, sink, 7);  // PlaybackSuspended
+                    g_stub_player = 0;
+                }
+                return;
+            }
+            call(c, real_media_tick);
         });
     }
 }
