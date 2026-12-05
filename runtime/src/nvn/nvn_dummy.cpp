@@ -68,25 +68,47 @@ VkImageView dummy_view(VkCommandBuffer cb, const ImageShape& shape) {
 }
 
 VkFormat texel_buffer_format(const ImageShape& shape) {
+    // SPIR-V SpvImageFormat enum values (1..39 per Khronos SPIR-V specification).
     switch (shape.format) {
-        case 1: return VK_FORMAT_R32G32B32A32_SFLOAT;   // Rgba32f
-        case 2: return VK_FORMAT_R16G16B16A16_SFLOAT;   // Rgba16f
-        case 3: return VK_FORMAT_R32_SFLOAT;            // R32f
-        case 4: return VK_FORMAT_R8G8B8A8_UNORM;        // Rgba8
-        case 5: return VK_FORMAT_R8G8B8A8_SNORM;        // Rgba8Snorm
-        case 6: return VK_FORMAT_R32G32_SFLOAT;         // Rg32f
-        case 7: return VK_FORMAT_R16G16_SFLOAT;         // Rg16f
-        case 11: return VK_FORMAT_R32G32B32A32_SINT;    // Rgba32i
-        case 12: return VK_FORMAT_R16G16B16A16_SINT;    // Rgba16i
-        case 13: return VK_FORMAT_R8G8B8A8_SINT;        // Rgba8i
-        case 14: return VK_FORMAT_R32_SINT;             // R32i
-        case 21: return VK_FORMAT_R32G32B32A32_UINT;    // Rgba32ui
-        case 22: return VK_FORMAT_R16G16B16A16_UINT;    // Rgba16ui
-        case 23: return VK_FORMAT_R8G8B8A8_UINT;        // Rgba8ui
-        case 24: return VK_FORMAT_R32_UINT;             // R32ui
-        case 27: return VK_FORMAT_R32G32_UINT;          // Rg32ui
-        case 32: return VK_FORMAT_R16_UINT;             // R16ui
-        case 33: return VK_FORMAT_R8_UINT;              // R8ui
+        case 1:  return VK_FORMAT_R32G32B32A32_SFLOAT;      // Rgba32f
+        case 2:  return VK_FORMAT_R16G16B16A16_SFLOAT;      // Rgba16f
+        case 3:  return VK_FORMAT_R32_SFLOAT;               // R32f
+        case 4:  return VK_FORMAT_R8G8B8A8_UNORM;           // Rgba8
+        case 5:  return VK_FORMAT_R8G8B8A8_SNORM;           // Rgba8Snorm
+        case 6:  return VK_FORMAT_R32G32_SFLOAT;            // Rg32f
+        case 7:  return VK_FORMAT_R16G16_SFLOAT;            // Rg16f
+        case 8:  return VK_FORMAT_B10G11R11_UFLOAT_PACK32;  // R11fG11fB10f
+        case 9:  return VK_FORMAT_R16_SFLOAT;               // R16f
+        case 10: return VK_FORMAT_R16G16B16A16_UNORM;       // Rgba16
+        case 11: return VK_FORMAT_A2B10G10R10_UNORM_PACK32; // Rgb10A2
+        case 12: return VK_FORMAT_R16G16_UNORM;             // Rg16
+        case 13: return VK_FORMAT_R8G8_UNORM;               // Rg8
+        case 14: return VK_FORMAT_R16_UNORM;                // R16
+        case 15: return VK_FORMAT_R8_UNORM;                 // R8
+        case 16: return VK_FORMAT_R16G16B16A16_SNORM;       // Rgba16Snorm
+        case 17: return VK_FORMAT_R16G16_SNORM;             // Rg16Snorm
+        case 18: return VK_FORMAT_R8G8_SNORM;               // Rg8Snorm
+        case 19: return VK_FORMAT_R16_SNORM;                // R16Snorm
+        case 20: return VK_FORMAT_R8_SNORM;                 // R8Snorm
+        case 21: return VK_FORMAT_R32G32B32A32_SINT;        // Rgba32i
+        case 22: return VK_FORMAT_R16G16B16A16_SINT;        // Rgba16i
+        case 23: return VK_FORMAT_R8G8B8A8_SINT;            // Rgba8i
+        case 24: return VK_FORMAT_R32_SINT;                 // R32i
+        case 25: return VK_FORMAT_R32G32_SINT;              // Rg32i
+        case 26: return VK_FORMAT_R16G16_SINT;              // Rg16i
+        case 27: return VK_FORMAT_R8G8_SINT;                // Rg8i
+        case 28: return VK_FORMAT_R16_SINT;                 // R16i
+        case 29: return VK_FORMAT_R8_SINT;                  // R8i
+        case 30: return VK_FORMAT_R32G32B32A32_UINT;        // Rgba32ui
+        case 31: return VK_FORMAT_R16G16B16A16_UINT;        // Rgba16ui
+        case 32: return VK_FORMAT_R8G8B8A8_UINT;            // Rgba8ui
+        case 33: return VK_FORMAT_R32_UINT;                 // R32ui
+        case 34: return VK_FORMAT_A2B10G10R10_UINT_PACK32;  // Rgb10a2ui
+        case 35: return VK_FORMAT_R32G32_UINT;              // Rg32ui
+        case 36: return VK_FORMAT_R16G16_UINT;              // Rg16ui
+        case 37: return VK_FORMAT_R8G8_UINT;                // Rg8ui
+        case 38: return VK_FORMAT_R16_UINT;                 // R16ui
+        case 39: return VK_FORMAT_R8_UINT;                  // R8ui
         default: break;
     }
     if (shape.component == ScalarType::Uint) return VK_FORMAT_R32_UINT;

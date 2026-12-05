@@ -104,8 +104,9 @@ void hle_pak_read_req(CPU& c) {
         const int32_t blocks_num = ld<int32_t>(handle + 0xd8);
         const int32_t m1 = ld<int32_t>(handle + 0x144);
         const int32_t m2 = ld<int32_t>(handle + 0x148);
-        const uint32_t none_idx = g_main_base ? ld<uint32_t>(g_main_base + 0x805bb40ull) : 0u;
-        const bool is_none = (m2 == 0) && (m1 == int32_t(none_idx) || m1 == 0);
+        const uint32_t raw_none = g_main_base ? ld<uint32_t>(g_main_base + 0x805bb40ull) : 0u;
+        const uint32_t none_idx = raw_none ? raw_none : 0x2d0u;
+        const bool is_none = (m2 == 0) && (m1 == int32_t(none_idx) || m1 == 0x2d0 || m1 == 0);
         const bool is_compressed = !is_none;
         // Uncompressed requests branch to 0xc6b20c and never index blocks[]; clamping them zeroed asset reads.
         if (is_compressed && blocks_num > 0 && block_size > 0) {
