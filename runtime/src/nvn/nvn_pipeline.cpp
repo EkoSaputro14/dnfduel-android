@@ -21,6 +21,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "nvn_pipeline.h"
 #include "nvn_ultrawide.h"
@@ -978,16 +979,46 @@ void pipeline_begin_submit() {
 
 uint64_t g_not_ready[6];  // why sampled_ready said no: no image, dirty, texel writes, rendered, not uploaded, layout
 
+static void log_not_ready_once(uint64_t texture, const Texture* t, int reason) {
+    static std::atomic<uint32_t> s_count{0};
+    if (s_count.load(std::memory_order_relaxed) >= 24) return;
+    static std::mutex s_mu;
+    static std::unordered_set<uint64_t> s_seen;
+    const uint64_t key = (texture << 3) | uint64_t(reason & 7);
+    std::lock_guard lk(s_mu);
+    if (s_seen.size() >= 24 || !s_seen.insert(key).second) return;
+    s_count.store(uint32_t(s_seen.size()), std::memory_order_relaxed);
+    static const char* kReasons[] = {"no_image", "dirty", "texel_writes", "rendered_layout", "not_uploaded", "uploaded_layout"};
+    const char* rname = (reason >= 0 && reason < 6) ? kReasons[reason] : "?";
+    if (!t) {
+        log("nvn: sampled_not_ready[%s] tex=%llx (null Texture*)", rname, (unsigned long long)texture);
+        return;
+    }
+    const GpuImage* img = t->image.get();
+    log("nvn: sampled_not_ready[%s] tex=%llx %ux%ux%u fmt=%#x tgt=%u flags=%#x lvls=%u mem=%llx sz=%llu img=%d ren=%d upl=%d lay=%d",
+        rname, (unsigned long long)texture, t->width, t->height, t->depth, t->format, t->target, t->flags, t->levels,
+        (unsigned long long)t->memory, (unsigned long long)t->storage_size, img ? 1 : 0,
+        img ? int(img->rendered) : -1, img ? int(img->uploaded) : -1, img ? int(img->layout) : -1);
+}
+
 bool sampled_ready(uint64_t texture) {
     Texture* t = get<Texture>(texture);
-    if (!t || !t->image) return g_not_ready[0]++, false;  // no image yet (missing textures are the caller's)
+    if (!t || !t->image) {
+        g_not_ready[0]++;
+        log_not_ready_once(texture, t, 0);
+        return false;  // no image yet (missing textures are the caller's)
+    }
     check_linear_content(*t);
     if (t->dirty && !t->image->rendered) return g_not_ready[1]++, false;
     if (t->has_writes.load(std::memory_order_acquire)) return g_not_ready[2]++, false;  // no lock (nvn.h)
     const GpuImage& img = *t->image;
     bool ok = img.rendered ? img.layout == VK_IMAGE_LAYOUT_GENERAL
                            : img.uploaded && img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    if (!ok) g_not_ready[img.rendered ? 3 : !img.uploaded ? 4 : 5]++;
+    if (!ok) {
+        const int r = img.rendered ? 3 : !img.uploaded ? 4 : 5;
+        g_not_ready[r]++;
+        log_not_ready_once(texture, t, r);
+    }
     return ok;
 }
 

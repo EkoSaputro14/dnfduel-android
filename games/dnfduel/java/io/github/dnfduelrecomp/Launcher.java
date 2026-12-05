@@ -965,7 +965,7 @@ public class Launcher extends Activity {
             sb.append("Android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
             sb.append("Date: ").append(new java.util.Date()).append("\n\n=== logcat ===\n");
             try {
-                Process p = Runtime.getRuntime().exec(new String[] {"logcat", "-d", "-t", "500"});
+                Process p = Runtime.getRuntime().exec(new String[] {"logcat", "-d", "-t", "4000", "-s", "dnfduel:V", "DEBUG:V", "AndroidRuntime:E"});
                 try (BufferedReader br = new BufferedReader(new java.io.InputStreamReader(p.getInputStream()))) {
                     for (String line; (line = br.readLine()) != null; ) sb.append(line).append('\n');
                 }
