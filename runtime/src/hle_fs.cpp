@@ -780,11 +780,14 @@ void ReadCacheStorageList(CPU& c) {  // (int* out, CacheStorageInfo*, handle, in
 void CloseCacheStorageList(CPU& c) {}
 void CreateCacheStorage(CPU& c) { c.x[0] = kOk; }
 void DeleteCacheStorage(CPU& c) { c.x[0] = kOk; }
-void MountCacheStorage(CPU& c) {  // (name, int index)
+static void mount_user_dir(CPU& c, const std::string& sub) {
     std::lock_guard lk(g_fs);
-    mount(cstr(c.x[0]), data_root() / "user" / ("cache" + std::to_string(int(c.x[1]))));
+    mount(cstr(c.x[0]), data_root() / "user" / sub);
     c.x[0] = kOk;
 }
+void MountCacheStorage(CPU& c) { mount_user_dir(c, "cache" + std::to_string(int(c.x[1]))); }
+void MountCacheStorageDefault(CPU& c) { mount_user_dir(c, "cache"); }
+void MountTemporaryStorage(CPU& c) { mount_user_dir(c, "temp"); }
 
 // ---- SDK 16 additions (Super Mario Bros. Wonder) ---------------------------------------------------------------
 // MountRom(name) without a cache buffer, and ReadFile(size_t* out, FileHandle, s64, void*, size_t, const ReadOption&)
@@ -968,6 +971,10 @@ NX_HLE("_ZN2nn2fs9FlushFileENS0_10FileHandleE", FlushFile);
 NX_HLE("_ZN2nn2fs25EnableGlobalFileDataCacheEPvm", EnableGlobalFileDataCache);
 NX_HLE("_ZN2nn2fs26DisableGlobalFileDataCacheEv", DisableGlobalFileDataCache);
 NX_HLE("_ZN2nn2fs6CommitEPKc", Commit);
+NX_HLE("_ZN2nn2fs14CommitSaveDataEPKc", Commit);
+NX_HLE("_ZN2nn2fs14ExtendSaveDataERKNS_7account3UidEll", Commit);
+NX_HLE("_ZN2nn2fs17MountCacheStorageEPKc", MountCacheStorageDefault);
+NX_HLE("_ZN2nn2fs21MountTemporaryStorageEPKc", MountTemporaryStorage);
 NX_HLE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", OpenDirectory);
 NX_HLE("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", ReadDirectory);
 NX_HLE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", CloseDirectory);
