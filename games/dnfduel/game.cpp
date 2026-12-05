@@ -561,6 +561,46 @@ void game::after_init() {
         }
         log("dnfduel: hooked %zu sdk nn::fs functions", hooked);
     }
+
+    if (const LoadedModule* main_mod = module_at(find_symbol("nnMain"))) {
+        // Guard FViewInfo::SetupUniformBufferParameters ([GEngine+0x6e0]+0x78) against NULL during early frames,
+        // falling back to GBlackTexture->TextureRHI (main+0x87c0fc0 -> +0x10).
+        const uint64_t site = main_mod->base + 0xbbcbd0ull;
+        const uint32_t expected[4] = {0xf9403d08u, 0xf9400908u, 0xf907e268u, 0xb9433a88u};
+        if (std::memcmp(reinterpret_cast<const void*>(site), expected, sizeof(expected)) == 0) {
+            void* cave = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (cave != MAP_FAILED) {
+                auto* w = static_cast<uint32_t*>(cave);
+                w[0] = 0xf9403d08u;  // ldr x8, [x8, #0x78]
+                w[1] = 0xb5000088u;  // cbnz x8, +0x10 (w[5])
+                w[2] = 0x58000148u;  // ldr x8, +0x28 (w[12]: &GBlackTexture)
+                w[3] = 0xf9400108u;  // ldr x8, [x8]
+                w[4] = 0xb4000048u;  // cbz x8, +0x08 (w[6])
+                w[5] = 0xf9400908u;  // ldr x8, [x8, #0x10]
+                w[6] = 0xf907e268u;  // str x8, [x19, #0xfc0]
+                w[7] = 0xb9433a88u;  // ldr w8, [x20, #0x338]
+                w[8] = 0x58000050u;  // ldr x16, +0x08 (w[10]: resume)
+                w[9] = 0xd61f0200u;  // br x16
+                *reinterpret_cast<uint64_t*>(w + 10) = main_mod->base + 0xbbcbe0ull;
+                *reinterpret_cast<uint64_t*>(w + 12) = main_mod->base + 0x87c0fc0ull;
+                mprotect(cave, 4096, PROT_READ | PROT_EXEC);
+                __builtin___clear_cache(static_cast<char*>(cave), static_cast<char*>(cave) + 64);
+
+                const uintptr_t pg = uintptr_t(site) & ~uintptr_t(4095);
+                const size_t pg_len = ((uintptr_t(site) + 16) - pg + 4095) & ~size_t(4095);
+                if (mprotect(reinterpret_cast<void*>(pg), pg_len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+                    mprotect(reinterpret_cast<void*>(pg), pg_len, PROT_READ | PROT_WRITE);
+                uint32_t tramp[4] = {0x58000050u, 0xd61f0200u, 0, 0};
+                *reinterpret_cast<uint64_t*>(tramp + 2) = reinterpret_cast<uint64_t>(cave);
+                std::memcpy(reinterpret_cast<void*>(site), tramp, sizeof(tramp));
+                mprotect(reinterpret_cast<void*>(pg), pg_len, PROT_READ | PROT_EXEC);
+                __builtin___clear_cache(reinterpret_cast<char*>(site), reinterpret_cast<char*>(site) + 16);
+                log("dnfduel: patched null guard at main+bbcbd0 -> %p", cave);
+            }
+        } else {
+            log("dnfduel: main+bbcbd0 signature mismatch");
+        }
+    }
 }
 
 }  // namespace nx
