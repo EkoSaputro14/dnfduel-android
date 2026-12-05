@@ -57,13 +57,47 @@ uint64_t g_real_open = 0, g_real_close = 0, g_real_read = 0, g_real_write = 0, g
          g_real_rename = 0, g_real_opendir = 0, g_real_readdir = 0, g_real_closedir = 0;
 uint64_t g_real_vabort = 0;
 uint64_t g_real_query_mem = 0, g_real_alloc_region = 0, g_real_set_heap = 0, g_real_alloc_block = 0;
-uint64_t g_real_pak_read_req = 0, g_main_base = 0;
+std::string read_utf16(uint64_t ptr, int max_chars = 128) {
+    if (ptr < 0x4000000000ull || ptr >= 0x8000000000ull || (ptr & 1)) return {};
+    std::string out;
+    out.reserve(size_t(max_chars));
+    for (int i = 0; i < max_chars; ++i) {
+        uint16_t ch = ld<uint16_t>(ptr + uint64_t(i) * 2);
+        if (!ch) break;
+        out.push_back(ch < 128 ? char(ch) : '?');
+    }
+    return out;
+}
+
+uint64_t g_real_pak_read_req = 0, g_real_bulk_req = 0, g_main_base = 0;
+
+void hle_bulk_req(CPU& c) {
+    const uint64_t bulk = c.x[0];
+    const int64_t off = int64_t(c.x[1]);
+    const int64_t sz = int64_t(c.x[2]);
+    if (bulk) {
+        const uint64_t base_off = ld<uint64_t>(bulk + 0x18);
+        const uint32_t flags = ld<uint32_t>(bulk + 0x20);
+        static std::atomic<int> bulk_logged{0};
+        if (bulk_logged.fetch_add(1) < 20) {
+            log("dnfduel: bulk_req bulk=%llx key=%llx base=%llu flags=%x off=%lld sz=%lld lr=%s",
+                (unsigned long long)bulk, (unsigned long long)ld<uint64_t>(bulk),
+                (unsigned long long)base_off, flags, (long long)off, (long long)sz,
+                describe(c.x[30]).c_str());
+        }
+    }
+    if (g_real_bulk_req) call(c, g_real_bulk_req);
+}
 
 void hle_pak_read_req(CPU& c) {
     const uint64_t handle = c.x[0];
     const int64_t offset = int64_t(c.x[1]);
     const int64_t size = int64_t(c.x[2]);
     if (handle) {
+        const uint64_t f08 = ld<uint64_t>(handle + 0x08);
+        const uint64_t f10 = ld<uint64_t>(handle + 0x10);
+        const uint64_t f18 = ld<uint64_t>(handle + 0x18);
+        const uint64_t f20 = ld<uint64_t>(handle + 0x20);
         const uint64_t file_size = ld<uint64_t>(handle + 0x28);
         const int32_t comp_num = ld<int32_t>(handle + 0x68);
         const uint32_t block_size = ld<uint32_t>(handle + 0x70);
@@ -78,26 +112,15 @@ void hle_pak_read_req(CPU& c) {
             const int64_t max_bytes = int64_t(blocks_num) * int64_t(block_size);
             const int64_t eff_size = (size == 0x7fffffffffffffffLL) ? (int64_t(file_size) - offset) : size;
             if (offset < 0 || eff_size < 0 || offset + eff_size > max_bytes) {
-                char pak_name[96] = "?";
-                const uint64_t pak = ld<uint64_t>(handle + 0x10);
-                if (pak) {
-                    const uint64_t ws = ld<uint64_t>(pak + 0x18);
-                    const int32_t wl = ld<int32_t>(pak + 0x20);
-                    if (ws && wl > 0) {
-                        int out_i = 0;
-                        const int n = wl < 95 ? wl : 95;
-                        for (int i = 0; i < n; ++i) {
-                            uint16_t ch = ld<uint16_t>(ws + uint64_t(i) * 2);
-                            if (!ch) break;
-                            pak_name[out_i++] = (ch < 128) ? char(ch) : '?';
-                        }
-                        pak_name[out_i] = 0;
-                    }
-                }
+                std::string pak_name = read_utf16(f10);
+                if (pak_name.empty()) pak_name = read_utf16(f08);
+                if (pak_name.empty()) pak_name = "?";
                 static std::atomic<int> logged{0};
-                if (logged.fetch_add(1) < 30) {
-                    log("dnfduel: pak ReadRequest OOB pak=%s off=%lld size=%lld file=%llu blk=%u comp=%d blocks=%d ptr=%llx m=%x:%x lr=%s",
-                        pak_name, (long long)offset, (long long)size, (unsigned long long)file_size,
+                if (logged.fetch_add(1) < 25) {
+                    log("dnfduel: pak ReadRequest OOB pak=%s none=%x off=%lld size=%lld file=%llu base=%llx:%llx h=%llx:%llx blk=%u comp=%d blocks=%d ptr=%llx m=%x:%x lr=%s",
+                        pak_name.c_str(), none_idx, (long long)offset, (long long)size,
+                        (unsigned long long)file_size, (unsigned long long)f18, (unsigned long long)f20,
+                        (unsigned long long)f08, (unsigned long long)f10,
                         block_size, comp_num, blocks_num, (unsigned long long)blocks_ptr,
                         m1, m2, describe(c.x[30]).c_str());
                 }
@@ -694,8 +717,10 @@ void game::after_init() {
         }
 
         // 3. Guard & diagnose FPakAsyncReadFileHandle::ReadRequest out-of-bounds block access at main+c6a8e8.
+        g_real_bulk_req = hook_function(main_mod->base + 0xf0fa48ull, hle_bulk_req);
         g_real_pak_read_req = hook_function(main_mod->base + 0xc6a8e8ull, hle_pak_read_req);
-        log("dnfduel: hooked main+c6a8e8 -> %llx", (unsigned long long)g_real_pak_read_req);
+        log("dnfduel: hooked main+f0fa48 -> %llx, main+c6a8e8 -> %llx",
+            (unsigned long long)g_real_bulk_req, (unsigned long long)g_real_pak_read_req);
 
         // 4. Unblock FSwitchMediaPlayer::Open (main+1962878) when movies cannot open: signal MediaOpened ->
         // PlaybackEndReached on TickFetch (main+1700f08) so UE4 transitions past pre-rendered intro movies.
@@ -712,13 +737,14 @@ void game::after_init() {
             call(c, fn);
         };
         real_media_open = hook_function(main_mod->base + 0x1962878ull, +[](CPU& c) {
-            uint64_t self = c.x[0], caller = c.x[30];
+            uint64_t self = c.x[0], url_str = c.x[1], caller = c.x[30];
+            std::string url = url_str ? read_utf16(ld<uint64_t>(url_str), 200) : "";
             call(c, real_media_open);
             uint64_t ok = c.x[0] & 0xff;
             uint64_t sink = self ? ld<uint64_t>(self + 0x38) : 0;
             uint32_t state = self ? ld<uint32_t>(self + 0x20) : 0;
-            log("dnfduel: MediaPlayer::Open -> %llu state=%u sink=%llx from %s",
-                (unsigned long long)ok, state, (unsigned long long)sink, describe(caller).c_str());
+            log("dnfduel: MediaPlayer::Open(%s) -> %llu state=%u sink=%llx from %s",
+                url.c_str(), (unsigned long long)ok, state, (unsigned long long)sink, describe(caller).c_str());
             if (!ok && self && sink) {
                 g_stub_player = self;
                 g_stub_ticks = 0;
