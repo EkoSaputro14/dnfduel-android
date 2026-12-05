@@ -936,14 +936,52 @@ void SetThreadPriority(CPU& c) {
 void GetThreadPriority(CPU& c) { c.x[0] = uint32_t(g_priority); }
 
 // ---- Extractor (stub: reports unsupported / 0 tracks so callers skip pre-rendered cutscenes cleanly) -----------
-void ExtractorCtor(CPU& c) { st<uint64_t>(c.x[0], 0); }
 void ExtractorDtor(CPU&) {}
+void ExtractorDeletingDtor(CPU& c) {
+    const uint64_t self = c.x[0];
+    ExtractorDtor(c);
+    static const uint64_t del = find_symbol("_ZdlPv");
+    if (del) {
+        c.x[0] = self;
+        call(c, del);
+    }
+}
 void ExtractorSetDataSource(CPU& c) { c.x[0] = 1; }  // non-zero status (unsupported)
 void ExtractorGetTrackCount(CPU& c) {
     if (c.x[1]) st<int32_t>(c.x[1], 0);
     c.x[0] = 1;
 }
-void ExtractorGetTrackConfiguration(CPU& c) { c.x[0] = 1; }
+void ExtractorFail(CPU& c) { c.x[0] = 1; }
+
+const std::array<const char*, 16> kExtractorVtable = {
+    "movie::Extractor::~Extractor",
+    "movie::Extractor::~Extractor (deleting)",
+    "movie::Extractor::SetDataSource (path)",
+    "movie::Extractor::SetDataSource (mem)",
+    "movie::Extractor::GetTrackCount",
+    "movie::Extractor::GetTrackConfiguration",
+    "movie::Extractor::SelectTrack",
+    "movie::Extractor::UnselectTrack",
+    "movie::Extractor::SeekTo",
+    "movie::Extractor::GetTrackIndexForAvailableData",
+    "movie::Extractor::Read",
+    "movie::Extractor::Advance",
+    "movie::Extractor::GetSampleTime",
+    "movie::Extractor::GetSampleMetaData",
+    "movie::Extractor::GetBufferedRange",
+    "movie::Extractor::SetDataSource (reader)",
+};
+
+void ExtractorCtor(CPU& c) {
+    static uint64_t vtable[kExtractorVtable.size()];
+    static std::once_flag once;
+    std::call_once(once, [] {
+        for (size_t k = 0; k < kExtractorVtable.size(); k++) vtable[k] = hle_address(kExtractorVtable[k]);
+    });
+    const uint64_t self = c.x[0];
+    st<uint64_t>(self, reinterpret_cast<uint64_t>(vtable));
+    if (self) st<uint64_t>(self + 8, 0);
+}
 
 }  // namespace
 
@@ -971,10 +1009,33 @@ NX_HLE("_ZNK5movie6Buffer4DataEv", BufferData);
 NX_HLE("_ZNK5movie6Buffer4SizeEv", BufferSize);
 NX_HLE("_ZNK5movie6Buffer6OffsetEv", BufferOffset);
 NX_HLE("_ZN5movie9ExtractorC1ENS_13ContainerTypeE", ExtractorCtor);
+NX_HLE("_ZN5movie9ExtractorC2ENS_13ContainerTypeE", ExtractorCtor);
+NX_HLE("_ZN5movie9ExtractorC1ENS_13ContainerTypeENS_9CacheSizeE", ExtractorCtor);
+NX_HLE("_ZN5movie9ExtractorC2ENS_13ContainerTypeENS_9CacheSizeE", ExtractorCtor);
 NX_HLE("_ZN5movie9ExtractorD1Ev", ExtractorDtor);
+NX_HLE("_ZN5movie9ExtractorD2Ev", ExtractorDtor);
+NX_HLE("_ZN5movie9ExtractorD0Ev", ExtractorDeletingDtor);
 NX_HLE("_ZN5movie9Extractor13SetDataSourceEPKc", ExtractorSetDataSource);
+NX_HLE("_ZN5movie9Extractor13SetDataSourceEPKvi", ExtractorSetDataSource);
+NX_HLE("_ZN5movie9Extractor13SetDataSourceEPNS_18ClientStreamReaderEPKc", ExtractorSetDataSource);
 NX_HLE("_ZN5movie9Extractor13GetTrackCountEPi", ExtractorGetTrackCount);
-NX_HLE("_ZN5movie9Extractor21GetTrackConfigurationEiPNS_9MediaDataE", ExtractorGetTrackConfiguration);
+NX_HLE("_ZN5movie9Extractor21GetTrackConfigurationEiPNS_9MediaDataE", ExtractorFail);
+NX_HLE("movie::Extractor::~Extractor", ExtractorDtor);
+NX_HLE("movie::Extractor::~Extractor (deleting)", ExtractorDeletingDtor);
+NX_HLE("movie::Extractor::SetDataSource (path)", ExtractorSetDataSource);
+NX_HLE("movie::Extractor::SetDataSource (mem)", ExtractorSetDataSource);
+NX_HLE("movie::Extractor::GetTrackCount", ExtractorGetTrackCount);
+NX_HLE("movie::Extractor::GetTrackConfiguration", ExtractorFail);
+NX_HLE("movie::Extractor::SelectTrack", ExtractorFail);
+NX_HLE("movie::Extractor::UnselectTrack", ExtractorFail);
+NX_HLE("movie::Extractor::SeekTo", ExtractorFail);
+NX_HLE("movie::Extractor::GetTrackIndexForAvailableData", ExtractorFail);
+NX_HLE("movie::Extractor::Read", ExtractorFail);
+NX_HLE("movie::Extractor::Advance", ExtractorFail);
+NX_HLE("movie::Extractor::GetSampleTime", ExtractorFail);
+NX_HLE("movie::Extractor::GetSampleMetaData", ExtractorFail);
+NX_HLE("movie::Extractor::GetBufferedRange", ExtractorFail);
+NX_HLE("movie::Extractor::SetDataSource (reader)", ExtractorSetDataSource);
 NX_HLE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", DecoderCtor);
 // The vtable's entries (kVtable), in its order: subsdk0's _ZTVN5movie7DecoderE.
 NX_HLE("movie::Decoder::~Decoder", DecoderDtor);
