@@ -948,8 +948,12 @@ void ExtractorDeletingDtor(CPU& c) {
 }
 void ExtractorSetDataSource(CPU& c) {
     static int logged = 0;
-    if (logged++ < 8)
-        log("movie: Extractor::SetDataSource (%s) from %s", hle_current_name(), describe(c.x[30]).c_str());
+    if (logged++ < 8) {
+        const char* nm = hle_current_name();
+        uint64_t s = std::strstr(nm, "reader") ? c.x[2] : std::strstr(nm, "path") ? c.x[1] : 0;
+        const char* uri = (s >= kModuleBase && s < kKernelBase) ? reinterpret_cast<const char*>(s) : "?";
+        log("movie: Extractor::SetDataSource (%s) uri='%s' from %s", nm, uri, describe(c.x[30]).c_str());
+    }
     c.x[0] = 1;
 }  // non-zero status (unsupported)
 void ExtractorGetTrackCount(CPU& c) {

@@ -542,9 +542,14 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
             c.x[1] = t->handle;
             static int n_logged = 0;
             if (g_trace || n_logged++ < 64) {
-                log("CreateThread handle %x entry %s arg %llx prio %d core %d from %s", t->handle,
-                    describe(t->entry).c_str(), (unsigned long long)c.x[2], int(c.x[4]), int32_t(c.x[5]),
-                    describe(c.x[30]).c_str());
+                uint64_t real_fn = 0, real_arg = 0;
+                if (c.x[2] && vm_query(c.x[2] + 0x68).state != kMemFree) {
+                    real_fn = ld<uint64_t>(c.x[2] + 0x60);
+                    real_arg = ld<uint64_t>(c.x[2] + 0x68);
+                }
+                log("CreateThread handle %x entry %s (fn %s arg %llx) prio %d from %s", t->handle,
+                    describe(t->entry).c_str(), describe(real_fn).c_str(), (unsigned long long)real_arg,
+                    int(c.x[4]), describe(c.x[30]).c_str());
             }
             break;
         }
