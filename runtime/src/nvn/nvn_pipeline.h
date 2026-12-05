@@ -162,5 +162,6 @@ VkImageViewType view_type(const ImageShape& shape);  // the view type a shader's
 bool dummy_ready(const ImageShape& shape);
 // A 1x1 black texture of the shape, for bindings with nothing behind them.
 VkImageView dummy_view(VkCommandBuffer cb, const ImageShape& shape);
+VkBufferView dummy_texel_view(const ImageShape& shape);
 
 }  // namespace nx::nvn

@@ -546,9 +546,9 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
                 if (c.x[2] && vm_query(c.x[2] + 0x68).state != kMemFree) {
                     real_fn = ld<uint64_t>(c.x[2] + 0x60);
                     real_arg = ld<uint64_t>(c.x[2] + 0x68);
-                    if (real_fn >= kModuleBase && real_fn < kKernelBase && vm_query(real_fn).state != kMemFree) {
+                    if (real_fn >= kModuleBase && vm_query(real_fn).state != kMemFree) {
                         uint64_t vt = ld<uint64_t>(real_fn);
-                        if (vt >= kModuleBase && vt < kKernelBase && vm_query(vt).state != kMemFree)
+                        if (vt >= kModuleBase && vm_query(vt).state != kMemFree)
                             vfn = ld<uint64_t>(vt);
                     }
                 }
