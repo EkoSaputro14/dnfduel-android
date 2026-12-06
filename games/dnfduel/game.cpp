@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <nx/game.h>
 #include <nx/runtime.h>
@@ -69,15 +71,105 @@ std::string read_utf16(uint64_t ptr, int max_chars = 128) {
     return out;
 }
 
-uint64_t g_real_pak_read_req = 0, g_real_bulk_req = 0, g_main_base = 0;
+uint64_t g_real_pak_read_req = 0, g_real_bulk_req = 0, g_real_open_async_read = 0, g_main_base = 0;
+
+struct BulkStreamCtx {
+    bool active = false;
+    bool in_redirect = false;
+    uint32_t flags = 0;
+    int64_t req_off = 0;
+    int64_t req_sz = 0;
+    uint64_t uexp_handle = 0;
+    int64_t uasset_size = 0;
+};
+thread_local BulkStreamCtx g_bulk_ctx;
+
+void hle_open_async_read(CPU& c) {
+    const uint64_t plat_file = c.x[0];
+    const uint64_t fname_ptr = c.x[1];
+    call(c, g_real_open_async_read);
+    const uint64_t h = c.x[0];
+    if (!g_bulk_ctx.active || g_bulk_ctx.in_redirect || !h || !g_main_base) return;
+    if (g_bulk_ctx.flags & 0x100u) return;
+
+    const uint64_t vt = ld<uint64_t>(h);
+    if (vt != g_main_base + 0x6c68208ull) return;  // FPakAsyncReadFileHandle vtable
+
+    const uint64_t uasset_sz = ld<uint64_t>(h + 0x28);
+    if (uasset_sz == 0) return;
+    if (g_bulk_ctx.req_off < int64_t(uasset_sz) && g_bulk_ctx.req_off + g_bulk_ctx.req_sz <= int64_t(uasset_sz)) return;
+
+    // FUntypedBulkData without flags&0x100 registered the .uasset extension (0x80601f0) while passing an
+    // archive-combined offset (TotalHeaderSize + offset_in_uexp). Redirect to the sibling .uexp file.
+    if (fname_ptr < 0x4000000000ull || fname_ptr >= 0x8000000000ull || (fname_ptr & 1)) return;
+    std::vector<uint16_t> u16;
+    u16.reserve(256);
+    for (int i = 0; i < 512; ++i) {
+        uint16_t ch = ld<uint16_t>(fname_ptr + uint64_t(i) * 2);
+        if (!ch) break;
+        u16.push_back(ch);
+    }
+    if (u16.size() < 7) return;
+    static const char kUasset[] = ".uasset";
+    for (int i = 0; i < 7; ++i) {
+        uint16_t ch = u16[u16.size() - 7 + i];
+        if (ch >= 128 || std::tolower(static_cast<unsigned char>(ch)) != kUasset[i]) return;
+    }
+    u16.resize(u16.size() - 7);
+    static const char kUexp[] = ".uexp";
+    for (int i = 0; i < 5; ++i) u16.push_back(uint16_t(kUexp[i]));
+    u16.push_back(0);
+
+    g_bulk_ctx.in_redirect = true;
+    c.x[0] = plat_file;
+    c.x[1] = reinterpret_cast<uint64_t>(u16.data());
+    call(c, g_real_open_async_read);
+    g_bulk_ctx.in_redirect = false;
+
+    const uint64_t h_uexp = c.x[0];
+    if (h_uexp) {
+        const uint64_t dtor = ld<uint64_t>(vt + 0x10);  // deleting destructor (~FPakAsyncReadFileHandle + free)
+        if (dtor) {
+            c.x[0] = h;
+            call(c, dtor);
+        }
+        g_bulk_ctx.uexp_handle = h_uexp;
+        g_bulk_ctx.uasset_size = int64_t(uasset_sz);
+        static std::atomic<int> redir_logged{0};
+        if (redir_logged.fetch_add(1) < 25) {
+            std::string ascii;
+            for (size_t i = 0; i + 1 < u16.size(); ++i) ascii.push_back(u16[i] < 128 ? char(u16[i]) : '?');
+            log("dnfduel: uexp redirect '%s' uasset=%llu uexp=%llu off=%lld->%lld sz=%lld",
+                ascii.c_str(), (unsigned long long)uasset_sz,
+                (unsigned long long)ld<uint64_t>(h_uexp + 0x28),
+                (long long)g_bulk_ctx.req_off,
+                (long long)(g_bulk_ctx.req_off - int64_t(uasset_sz)),
+                (long long)g_bulk_ctx.req_sz);
+        }
+        c.x[0] = h_uexp;
+        return;
+    }
+
+    static std::atomic<int> fail_logged{0};
+    if (fail_logged.fetch_add(1) < 10) {
+        std::string ascii;
+        for (size_t i = 0; i + 1 < u16.size(); ++i) ascii.push_back(u16[i] < 128 ? char(u16[i]) : '?');
+        log("dnfduel: uexp redirect miss '%s' uasset=%llu off=%lld sz=%lld",
+            ascii.c_str(), (unsigned long long)uasset_sz,
+            (long long)g_bulk_ctx.req_off, (long long)g_bulk_ctx.req_sz);
+    }
+    c.x[0] = h;
+}
 
 void hle_bulk_req(CPU& c) {
     const uint64_t bulk = c.x[0];
     const int64_t off = int64_t(c.x[1]);
     const int64_t sz = int64_t(c.x[2]);
+    const BulkStreamCtx prev = g_bulk_ctx;
     if (bulk) {
         const uint64_t base_off = ld<uint64_t>(bulk + 0x18);
         const uint32_t flags = ld<uint32_t>(bulk + 0x20);
+        g_bulk_ctx = {true, false, flags, int64_t(base_off) + off, sz, 0, 0};
         static std::atomic<int> bulk_logged{0};
         if (bulk_logged.fetch_add(1) < 20) {
             log("dnfduel: bulk_req bulk=%llx key=%llx base=%llu flags=%x off=%lld sz=%lld lr=%s",
@@ -87,13 +179,22 @@ void hle_bulk_req(CPU& c) {
         }
     }
     if (g_real_bulk_req) call(c, g_real_bulk_req);
+    g_bulk_ctx = prev;
 }
 
 void hle_pak_read_req(CPU& c) {
     const uint64_t handle = c.x[0];
-    const int64_t offset = int64_t(c.x[1]);
+    int64_t offset = int64_t(c.x[1]);
     const int64_t size = int64_t(c.x[2]);
     if (handle) {
+        if (g_bulk_ctx.active && handle == g_bulk_ctx.uexp_handle && g_bulk_ctx.uasset_size > 0) {
+            const int64_t adj = offset - g_bulk_ctx.uasset_size;
+            if (adj >= 0) {
+                c.x[1] = uint64_t(adj);
+                offset = adj;
+            }
+            g_bulk_ctx.uexp_handle = 0;
+        }
         const uint64_t f10 = ld<uint64_t>(handle + 0x10);
         const uint64_t f18 = ld<uint64_t>(handle + 0x18);
         const uint64_t f20 = ld<uint64_t>(handle + 0x20);
@@ -746,11 +847,13 @@ void game::after_init() {
             return;
         }
 
-        // 3. Guard & diagnose FPakAsyncReadFileHandle::ReadRequest out-of-bounds block access at main+c6a8e8.
+        // 3. Redirect .uasset BulkData streaming requests that cross into .uexp & guard OOB ReadRequests.
+        g_real_open_async_read = hook_function(main_mod->base + 0xc3601cull, hle_open_async_read);
         g_real_bulk_req = hook_function(main_mod->base + 0xf0fa48ull, hle_bulk_req);
         g_real_pak_read_req = hook_function(main_mod->base + 0xc6a8e8ull, hle_pak_read_req);
-        log("dnfduel: hooked main+f0fa48 -> %llx, main+c6a8e8 -> %llx",
-            (unsigned long long)g_real_bulk_req, (unsigned long long)g_real_pak_read_req);
+        log("dnfduel: hooked main+c3601c -> %llx, main+f0fa48 -> %llx, main+c6a8e8 -> %llx",
+            (unsigned long long)g_real_open_async_read, (unsigned long long)g_real_bulk_req,
+            (unsigned long long)g_real_pak_read_req);
 
         // 4. Unblock FSwitchMediaPlayer::Open (main+1962878) when movies cannot open: signal MediaOpened ->
         // PlaybackEndReached on TickFetch (main+1700f08) so UE4 transitions past pre-rendered intro movies.

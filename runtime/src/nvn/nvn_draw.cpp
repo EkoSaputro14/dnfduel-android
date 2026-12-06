@@ -841,6 +841,26 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 g_state.viewport[0], g_state.viewport[1], g_state.viewport[2], g_state.viewport[3]);
         }
     }
+    if (const char* t2d = std::getenv("NX_TRACE_2D")) {
+        static const uint64_t target_frame = std::strtoull(t2d, nullptr, 10);
+        if (g_frame.load() == target_frame) {
+            GpuImage* wi = t.color_count && t.colors[0] ? image_of(t.colors[0]) : nullptr;
+            std::string smp;
+            for (const ResolvedTexture& r : g_textures.resolved) {
+                GpuImage* si = r.texture ? image_of(r.texture) : nullptr;
+                char bb[48];
+                std::snprintf(bb, sizeof bb, " %ux%u(fmt%x)", si ? si->width : 0, si ? si->height : 0, si ? si->nvn_format : 0);
+                smp += bb;
+            }
+            const BlendTarget& b0 = key.blend[0];
+            log("trace2d f%llu d%llu tgt %ux%u(%x) vs %s fs %s cnt %d dt %d bl %d(%d/%d) smp:%s",
+                (unsigned long long)target_frame, (unsigned long long)g_stats.total,
+                wi ? wi->width : 0, wi ? wi->height : 0, wi ? wi->nvn_format : 0,
+                vs->hash.substr(0, 12).c_str(), fs ? fs->hash.substr(0, 12).c_str() : "-",
+                indexed ? c.i[0] : c.i[1], g_state.depth.depth_test,
+                key.color.blend_enable[0], b0.src_rgb, b0.dst_rgb, smp.c_str());
+        }
+    }
     VkPipeline pipeline = graphics_pipeline(key, layout);
     if (!pipeline) {
         g_stats.no_pipeline++;

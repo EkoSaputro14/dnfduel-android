@@ -84,6 +84,7 @@ const Layout kLayouts[] = {
     {"wonder", kWonder, std::size(kWonder), false, kY, 0.15f, 0.72f},
     {"p5r", kP5R, std::size(kP5R), true, 0, 0.15f, 0.76f},
     {"nier", kP5R, std::size(kP5R), true, 0, 0.15f, 0.76f},  // the same buttons; ControlsEditor.java has the copy
+    {"dnfduel", kP5R, std::size(kP5R), true, 0, 0.15f, 0.76f},
 };
 
 const Layout* layout() {
