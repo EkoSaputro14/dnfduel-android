@@ -129,7 +129,7 @@ void set_texture_handle(NvnMeaning& m, bool image, int bank, int word) {
         } else if (!image && word >= 90) {
             m.source = NvnSource::PackedHandle;  // a separate texture slot read as a combined handle (sampler id 0)
         }
-    } else if (m.bank >= 3) {
+    } else if (m.bank >= 3 && !image) {
         m.source = NvnSource::HandleInUniform;
         m.index = m.bank - 3;
     }

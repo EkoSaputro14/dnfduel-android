@@ -160,7 +160,6 @@ uint64_t g_spill_size = 0, g_spill_used = 0, g_spill_total = 0;
 // Images of destroyed textures, with the serial of the last submit that may still use them.
 std::mutex g_grave_lock;
 std::vector<std::pair<uint64_t, std::shared_ptr<GpuImage>>> g_grave;
-std::vector<std::pair<uint64_t, VkBufferView>> g_grave_buffer_views;
 struct StagingEntry {
     uint64_t serial = 0;
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -980,15 +979,8 @@ void reclaim_staging(uint64_t completed, uint32_t current_part_limit) {
     for (auto& [b, m] : staging) p_vkDestroyBuffer(vk_device(), b, nullptr), p_vkFreeMemory(vk_device(), m, nullptr);
 }
 
-void defer_buffer_view(VkBufferView view) {
-    if (!view) return;
-    std::lock_guard lk(g_grave_lock);
-    g_grave_buffer_views.push_back({g_submitted + 1, view});
-}
-
 void free_retired_images(uint64_t completed) {
     std::vector<std::shared_ptr<GpuImage>> dead;
-    std::vector<VkBufferView> dead_views;
     {
         std::lock_guard lk(g_grave_lock);
         g_reuse_clock++;  // once per submit and present
@@ -1004,12 +996,7 @@ void free_retired_images(uint64_t completed) {
                                           [&](const auto& e) { return e.first > completed; });
         for (auto it = done; it != g_grave.end(); ++it) dead.push_back(std::move(it->second));
         g_grave.erase(done, g_grave.end());
-        auto vdone = std::stable_partition(g_grave_buffer_views.begin(), g_grave_buffer_views.end(),
-                                           [&](const auto& e) { return e.first > completed; });
-        for (auto it = vdone; it != g_grave_buffer_views.end(); ++it) dead_views.push_back(it->second);
-        g_grave_buffer_views.erase(vdone, g_grave_buffer_views.end());
     }
-    for (VkBufferView v : dead_views) p_vkDestroyBufferView(vk_device(), v, nullptr);
     reclaim_staging(completed, 0);
     for (auto& img : dead) {
         if (!img || !img->image) continue;
