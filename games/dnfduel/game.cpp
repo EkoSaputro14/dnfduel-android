@@ -724,6 +724,10 @@ void game::after_init() {
     setenv("NX_GPU_TIME_FEED", time_feed_val, 0);
     setenv("NX_TRACE_FS", "1", 0);
 #endif
+    const char* perf_env = std::getenv("NX_UE4_PERF");
+    const bool ue4_perf_off = (perf_env && perf_env[0] == '0');
+    int target_screen_pct = 100;
+    int target_dyn_res = 0;
     {
         auto load_virtual_ini = [](const char* host_name, const char* const* guest_paths, size_t count) -> bool {
             const std::string ini_path = plat::data_root() + "/" + host_name;
@@ -767,9 +771,7 @@ void game::after_init() {
         const bool has_dp = load_virtual_ini("DeviceProfiles.ini", kDpPaths, std::size(kDpPaths));
         load_virtual_ini("Scalability.ini", kScalabilityPaths, std::size(kScalabilityPaths));
 
-        const char* perf_env = std::getenv("NX_UE4_PERF");
-        const bool perf_off = (perf_env && perf_env[0] == '0');
-        if (!perf_off) {
+        if (!ue4_perf_off) {
             const char* gfx_env = std::getenv("NX_GFX_PRESET");
             if (!gfx_env || !*gfx_env) gfx_env = std::getenv("GRAPHICS");
             const std::string preset = (gfx_env && *gfx_env) ? gfx_env : "low";
@@ -804,6 +806,8 @@ void game::after_init() {
             };
             screen_pct = env_int("NX_GFX_SCREEN_PCT", screen_pct, 50, 150);
             dyn_res = env_int("NX_GFX_DYN_RES", dyn_res, 0, 2);
+            target_screen_pct = screen_pct;
+            target_dyn_res = dyn_res;
             shadows = env_int("NX_GFX_SHADOWS", shadows, 0, 3);
             aa = env_int("NX_GFX_AA", aa, 0, 2);
             textures = env_int("NX_GFX_TEXTURES", textures, 0, 3);
@@ -1125,6 +1129,65 @@ void game::after_init() {
                     munmap(cave, 4096);
                     log("dnfduel: main+19f92c8 signature mismatch");
                 }
+            }
+        }
+
+        // 3c. Override ArcSys UREDScreenPercentageManager dynamic scene downscaling (480x270 in 720p battle,
+        // 1152x648 in 1080p battle) when Dynamic Resolution is Off so Render Scale locks at target_screen_pct%.
+        if (!ue4_perf_off && target_dyn_res == 0 && !(std::getenv("NX_NO_RES_FIX") && std::getenv("NX_NO_RES_FIX")[0] == '1')) {
+            const float pct_f = float(target_screen_pct);
+            uint32_t pct_bits = 0;
+            std::memcpy(&pct_bits, &pct_f, 4);
+            const uint16_t hi16 = uint16_t(pct_bits >> 16);
+            const uint32_t movz_w8 = 0x52a00008u | (uint32_t(hi16) << 5);  // movz w8, #hi16, lsl #16
+
+            struct ResPatchSite {
+                uint64_t off;
+                uint32_t expected[4];
+            };
+            static const ResPatchSite kResSites[] = {
+                {0xcecfc0ull, {0xbd400560u, 0x1e22c000u, 0x90036fe8u, 0xf946d114u}},
+                {0x1269c50ull, {0xbd400540u, 0x1e22c000u, 0xf00343e8u, 0xf946d114u}},
+            };
+            for (const auto& rs : kResSites) {
+                const uint64_t site = main_mod->base + rs.off;
+                void* cave = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (cave != MAP_FAILED) {
+                    auto* w = static_cast<uint32_t*>(cave);
+                    w[0] = movz_w8;      // movz w8, #hi16, lsl #16
+                    w[1] = 0x1e270100u;  // fmov s0, w8
+                    w[2] = 0x1e22c000u;  // fcvt d0, s0
+                    w[3] = 0x580000a8u;  // ldr x8, +0x14 (w[8]: main+0x7ae8da0)
+                    w[4] = 0xf9400114u;  // ldr x20, [x8]
+                    w[5] = 0x580000b0u;  // ldr x16, +0x14 (w[10]: site + 16)
+                    w[6] = 0xd61f0200u;  // br x16
+                    w[7] = 0xd503201fu;  // nop
+                    *reinterpret_cast<uint64_t*>(w + 8) = main_mod->base + 0x7ae8da0ull;
+                    *reinterpret_cast<uint64_t*>(w + 10) = site + 16;
+                    if (install_tramp(site, rs.expected, cave, 64)) {
+                        log("dnfduel: patched ScreenPercentage %d%% at main+%llx -> %p",
+                            target_screen_pct, (unsigned long long)rs.off, cave);
+                    } else {
+                        munmap(cave, 4096);
+                        log("dnfduel: main+%llx signature mismatch", (unsigned long long)rs.off);
+                    }
+                }
+            }
+
+            const uint64_t site3 = main_mod->base + 0x180eb00ull;
+            const uint32_t exp3[4] = {0x52a85908u, 0x1e270101u, 0x1e249002u, 0x1e222000u};
+            if (std::memcmp(reinterpret_cast<const void*>(site3), exp3, sizeof(exp3)) == 0) {
+                const uintptr_t pg = site3 & ~4095ull;
+                const size_t pg_len = ((site3 & 4095ull) > 4080ull) ? 8192 : 4096;
+                mprotect(reinterpret_cast<void*>(pg), pg_len, PROT_READ | PROT_WRITE | PROT_EXEC);
+                auto* w3 = reinterpret_cast<uint32_t*>(site3);
+                w3[0] = movz_w8;      // movz w8, #hi16, lsl #16 (loads s1 = pct)
+                w3[2] = 0x1e204022u;  // fmov s2, s1 (forces clamp output = pct)
+                mprotect(reinterpret_cast<void*>(pg), pg_len, PROT_READ | PROT_EXEC);
+                __builtin___clear_cache(reinterpret_cast<char*>(site3), reinterpret_cast<char*>(site3) + 16);
+                log("dnfduel: patched SetScreenPercentage clamp %d%% at main+180eb00", target_screen_pct);
+            } else {
+                log("dnfduel: main+180eb00 signature mismatch");
             }
         }
 
