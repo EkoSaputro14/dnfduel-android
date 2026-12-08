@@ -715,11 +715,13 @@ void game::renderer_start() {}
 void game::first_frame() {}
 
 void game::after_init() {
+    const char* dyn_env = std::getenv("NX_GFX_DYN_RES");
+    const char* time_feed_val = (dyn_env && (dyn_env[0] == '1' || dyn_env[0] == '2')) ? "1" : "0";
 #if defined(_WIN32)
-    if (!std::getenv("NX_GPU_TIME_FEED")) _putenv_s("NX_GPU_TIME_FEED", "1");
+    if (!std::getenv("NX_GPU_TIME_FEED")) _putenv_s("NX_GPU_TIME_FEED", time_feed_val);
     if (!std::getenv("NX_TRACE_FS")) _putenv_s("NX_TRACE_FS", "1");
 #else
-    setenv("NX_GPU_TIME_FEED", "1", 0);
+    setenv("NX_GPU_TIME_FEED", time_feed_val, 0);
     setenv("NX_TRACE_FS", "1", 0);
 #endif
     {
@@ -733,6 +735,10 @@ void game::after_init() {
             while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) ini_data.append(buf, n);
             std::fclose(f);
             if (ini_data.empty()) return false;
+            if (ini_data.find('[') == std::string::npos) {
+                log("dnfduel: ignoring malformed custom %s (missing [Section] header)", host_name);
+                return false;
+            }
             for (size_t i = 0; i < count; ++i) add_virtual_file(guest_paths[i], ini_data);
             log("dnfduel: loaded custom %s override (%zu bytes)", host_name, ini_data.size());
             return true;
@@ -820,6 +826,9 @@ void game::after_init() {
             // Resolution & dynamic resolution
             add_cvar("r.ScreenPercentage", screen_pct);
             add_cvar("r.DynamicRes.OperationMode", dyn_res ? 2 : 0);
+            add_cvar("r.DynamicRes.MinScreenPercentage", dyn_res ? 65 : screen_pct);
+            add_cvar("r.DynamicRes.MaxScreenPercentage", screen_pct);
+            add_cvar("r.SecondaryScreenPercentage.GameViewport", 100);
 
             // Shadows (0..3)
             static const int kShadowRes[] = {0, 512, 1024, 2048};
@@ -835,6 +844,9 @@ void game::after_init() {
             // Textures (0..3)
             const int tex_mip_bias = (textures == 0) ? 2 : (textures == 1 ? 1 : 0);
             add_cvar("r.Streaming.MipBias", tex_mip_bias);
+            add_cvar("r.Streaming.PoolSize", textures >= 2 ? 1000 : (textures == 1 ? 512 : 256));
+            add_cvar("r.Streaming.MaxEffectiveScreenSize", 0);
+            add_cvar("r.Streaming.Boost", textures >= 2 ? 2 : 1);
 
             // Effects (0..3)
             static const int kParticleBias[] = {2, 1, 0, 0};
@@ -920,7 +932,8 @@ void game::after_init() {
                 std::string dp_ini;
                 for (const char* hdr : {"[Switch DeviceProfile]\n", "[Switch_Handheld DeviceProfile]\n",
                                         "[Switch_Console DeviceProfile]\n", "[SwitchHandheld DeviceProfile]\n",
-                                        "[SwitchConsole DeviceProfile]\n"}) {
+                                        "[SwitchConsole DeviceProfile]\n", "[SwitchDocked DeviceProfile]\n",
+                                        "[Switch_Docked DeviceProfile]\n"}) {
                     dp_ini += hdr;
                     dp_ini += dp_cvars;
                     dp_ini.push_back('\n');

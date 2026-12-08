@@ -1347,7 +1347,7 @@ public class Launcher extends Activity {
         config.put("NX_GFX_PRESET", config.get("GRAPHICS"));
         if (!config.containsKey("NX_SUBMIT_CHUNK_DRAWS")) config.put("NX_SUBMIT_CHUNK_DRAWS", "150");
         if (!config.containsKey("NX_GPU_INDIRECT")) config.put("NX_GPU_INDIRECT", "0");
-        if (!config.containsKey("NX_GPU_TIME_FEED")) config.put("NX_GPU_TIME_FEED", "1");
+        config.put("NX_GPU_TIME_FEED", "0".equals(config.get("NX_GFX_DYN_RES")) ? "0" : "1");
         writeConfig(new File(dataDir(), "config.txt"), config);
     }
 
