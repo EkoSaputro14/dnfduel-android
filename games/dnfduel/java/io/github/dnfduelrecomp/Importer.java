@@ -13,6 +13,9 @@ final class Importer {
     /** Blocking: 0 when shaders are translated from an already-extracted romfs/Data + exefs/main. */
     static native int runShaders(String romfsDataDir, String mainPath, String dataDir, String workDir, int jobs);
 
+    /** Blocking: returns sorted imported AOC indices into dataDir/aoc/<index>, or null on error (see error()). */
+    static native int[] runDlc(int[] nspFds, String[] nspNames, String keysPath, String titleKeysPath, String dataDir);
+
     /** {phase, done, total}: 1 importing (MiB), 2 extracting shaders, 3 translating, 4 finishing, 5 done. */
     static native int[] progress();
 

@@ -40,4 +40,9 @@ struct Options {
 // 0 on success; else the error message is in `error` (no key material in it).
 int run_import(const std::vector<InputFile>& inputs, const Options& opt, std::string& error);
 
+// Extract AddOnContent (DLC) NSPs into <out_dir>/aoc/<index>/ (index = title_id & 0xFFF).
+// `imported_indices` receives the sorted AOC indices extracted. 0 on success; else error is set (never key material).
+int run_import_dlc(const std::vector<InputFile>& inputs, const Options& opt,
+                   std::vector<int>& imported_indices, std::string& error);
+
 }  // namespace nxi

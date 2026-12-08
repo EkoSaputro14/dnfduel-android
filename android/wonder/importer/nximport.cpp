@@ -1085,21 +1085,22 @@ int verify_outputs(Run& run, const std::string& out, std::string& error) {
     return 0;
 }
 
-int import_main(Run& run, const std::vector<InputFile>& inputs, std::string& error) {
-    const Options& opt = run.opt;
-    if (!crypto_self_test()) fail("internal error: crypto self-test failed");
-    if (opt.out_dir.empty()) fail("no output folder");
-    mkdirs(opt.out_dir + "/.import");
-    if (opt.verify_only) return verify_outputs(run, opt.out_dir, error);
+struct ScannedEntry {
+    Storage* nsp;
+    std::string cont;
+    std::string name;
+    uint64_t off, size;
+};
 
-    // inputs
-    Keys keys;
+// Loads prod.keys/title.keys, opens NSP/XCI containers, and extracts tickets + container entries.
+void scan_inputs(Run& run, const std::vector<InputFile>& inputs, Keys& keys, uint8_t hk[32],
+                 std::vector<std::unique_ptr<Storage>>& owned_files, std::vector<ScannedEntry>& entries,
+                 std::map<std::string, Ticket>& tickets) {
     struct Container {
         std::string name;
         Storage* st;
         bool xci;
     };
-    std::vector<std::unique_ptr<Storage>> owned_files;
     std::vector<Container> conts;
     std::map<std::string, std::map<int, Storage*>> split;  // stem -> part number -> file
     bool have_prod = false;
@@ -1144,20 +1145,11 @@ int import_main(Run& run, const std::vector<InputFile>& inputs, std::string& err
     }
     if (!have_prod) fail("prod.keys not found in the chosen folder");
     if (conts.empty()) fail("no .nsp or .xci file in the chosen folder");
-    uint8_t hk[32];
     if (!keys.header_key(hk)) fail("prod.keys has no header_key");
     run.log("keys: %zu named keys, %zu title keys (values are never shown)", keys.named.size(), keys.title.size());
 
     // scan the containers: tickets first (any container's ticket can serve any NCA), then the NCAs
     run.pr = {"scan", 0, conts.size(), ""};
-    struct Entry {
-        Storage* nsp;
-        std::string cont;
-        std::string name;
-        uint64_t off, size;
-    };
-    std::vector<Entry> entries;
-    std::map<std::string, Ticket> tickets;
     for (const Container& c : conts) {
         std::string parts;
         std::vector<ContEntry> files;
@@ -1182,6 +1174,21 @@ int import_main(Run& run, const std::vector<InputFile>& inputs, std::string& err
         run.pr.done++;
         run.report();
     }
+}
+
+int import_main(Run& run, const std::vector<InputFile>& inputs, std::string& error) {
+    const Options& opt = run.opt;
+    if (!crypto_self_test()) fail("internal error: crypto self-test failed");
+    if (opt.out_dir.empty()) fail("no output folder");
+    mkdirs(opt.out_dir + "/.import");
+    if (opt.verify_only) return verify_outputs(run, opt.out_dir, error);
+
+    Keys keys;
+    uint8_t hk[32];
+    std::vector<std::unique_ptr<Storage>> owned_files;
+    std::vector<ScannedEntry> entries;
+    std::map<std::string, Ticket> tickets;
+    scan_inputs(run, inputs, keys, hk, owned_files, entries, tickets);
     std::vector<std::unique_ptr<Nca>> ncas;
     for (auto& e : entries) {
         std::string n = lower(e.name);
@@ -1442,6 +1449,99 @@ int import_main(Run& run, const std::vector<InputFile>& inputs, std::string& err
     return 0;
 }
 
+int import_dlc_main(Run& run, const std::vector<InputFile>& inputs, std::vector<int>& imported_indices, std::string&) {
+    const Options& opt = run.opt;
+    imported_indices.clear();
+    if (!crypto_self_test()) fail("internal error: crypto self-test failed");
+    if (opt.out_dir.empty()) fail("no output folder");
+
+    Keys keys;
+    uint8_t hk[32];
+    std::vector<std::unique_ptr<Storage>> owned_files;
+    std::vector<ScannedEntry> entries;
+    std::map<std::string, Ticket> tickets;
+    scan_inputs(run, inputs, keys, hk, owned_files, entries, tickets);
+
+    std::vector<std::unique_ptr<Nca>> dlcs;
+    for (auto& e : entries) {
+        std::string n = lower(e.name);
+        if (!ends_with(n, ".nca") && !ends_with(n, ".ncz")) continue;
+        if (ends_with(n, ".ncz")) fail("%s: compressed NCZ content is not supported; use an uncompressed NSP", e.name.c_str());
+        auto nca = open_nca(e.nsp, e.off, e.size, e.name, keys, hk, tickets);
+        if (nca && nca->content_type == 5) {
+            nca->src = e.cont;
+            dlcs.push_back(std::move(nca));
+        }
+    }
+    secure_zero(hk, sizeof hk);
+
+    if (dlcs.empty()) fail("no DLC (AddOnContent) found in the selected NSP file(s)");
+
+    std::set<int> imported;
+    std::vector<uint8_t> buf(kChunk);
+    for (auto& nca : dlcs) {
+        run.check_cancel();
+        int aoc_idx = int(nca->title_id & 0xFFFull);
+        if (aoc_idx <= 0 || aoc_idx >= 4096) continue;
+        if (opt.title_id != 0) {
+            uint64_t expected_dlc_base = (opt.title_id & ~0xFFFull) + 0x1000;
+            if ((nca->title_id & ~0xFFFull) != expected_dlc_base) continue;
+        }
+        if (!nca->key_ok) fail("%s (%s): %s", nca->name.c_str(), nca->src.c_str(), nca->key_problem.c_str());
+
+        std::string aoc_dir = opt.out_dir + "/aoc/" + std::to_string(aoc_idx);
+        mkdirs(aoc_dir);
+
+        int romfs_idx = -1;
+        for (int i = 0; i < 4; i++) {
+            if (nca->sec[i].present && nca->sec[i].partition() == 0 && !nca->sec[i].is_patch()) {
+                romfs_idx = i;
+                break;
+            }
+        }
+        if (romfs_idx >= 0) {
+            Storage* sec = nca->sec[romfs_idx].is_sparse() ? sparse_section(*nca, romfs_idx)
+                                                            : plain_section(*nca, romfs_idx);
+            auto rom = open_ivfc(sec, nca->sec[romfs_idx].fs, nca->name);
+            if (rom->size >= 0x50) {
+                uint8_t rh[0x50];
+                rom->read(0, rh, sizeof rh);
+                if (rd64(rh) != 0x50) fail("%s: DLC RomFS header not recognised", nca->name.c_str());
+                uint64_t dir_off = rd64(rh + 0x18), dir_size = rd64(rh + 0x20);
+                uint64_t file_off = rd64(rh + 0x38), file_size_ = rd64(rh + 0x40);
+                uint64_t data_off = rd64(rh + 0x48);
+                if (dir_size > (64u << 20) || file_size_ > (64u << 20)) fail("%s: DLC RomFS tables implausibly large", nca->name.c_str());
+                std::vector<uint8_t> dirs(dir_size), files(file_size_);
+                if (dir_size > 0) rom->read(dir_off, dirs.data(), dirs.size());
+                if (file_size_ > 0) rom->read(file_off, files.data(), files.size());
+                std::vector<RomfsFile> list;
+                std::vector<std::string> dir_list;
+                if (dir_size >= 0x18) walk_romfs(dirs, files, 0, "", list, dir_list, 0);
+                for (const auto& dname : dir_list) mkdirs(aoc_dir + "/" + dname);
+                for (const auto& f : list) {
+                    if (data_off + f.off + f.size > rom->size) fail("%s: DLC file %s lies outside the image", nca->name.c_str(), f.path.c_str());
+                    Writer w(aoc_dir + "/" + f.path);
+                    for (uint64_t pos = 0; pos < f.size;) {
+                        size_t m = size_t(std::min<uint64_t>(buf.size(), f.size - pos));
+                        rom->read(data_off + f.off + pos, buf.data(), m);
+                        w.write(buf.data(), m);
+                        pos += m;
+                    }
+                    w.commit();
+                }
+                run.log("dlc aoc/%d (%s): extracted %zu files", aoc_idx, tid_str(nca->title_id).c_str(), list.size());
+            }
+        }
+        imported.insert(aoc_idx);
+    }
+
+    if (imported.empty()) fail("no DLC (AddOnContent) matching this title was found in the selected NSP file(s)");
+    imported_indices.assign(imported.begin(), imported.end());
+    run.pr.phase = "done";
+    run.report(true);
+    return 0;
+}
+
 }  // namespace
 
 int run_import(const std::vector<InputFile>& inputs, const Options& opt, std::string& error) {
@@ -1450,6 +1550,23 @@ int run_import(const std::vector<InputFile>& inputs, const Options& opt, std::st
         return import_main(run, inputs, error);
     } catch (const Cancelled&) {
         error = "cancelled (run the import again to continue where it stopped)";
+        return 4;
+    } catch (const Fail& e) {
+        error = e.what();
+        return 1;
+    } catch (const std::bad_alloc&) {
+        error = "out of memory";
+        return 1;
+    }
+}
+
+int run_import_dlc(const std::vector<InputFile>& inputs, const Options& opt,
+                   std::vector<int>& imported_indices, std::string& error) {
+    Run run(opt);
+    try {
+        return import_dlc_main(run, inputs, imported_indices, error);
+    } catch (const Cancelled&) {
+        error = "cancelled";
         return 4;
     } catch (const Fail& e) {
         error = e.what();

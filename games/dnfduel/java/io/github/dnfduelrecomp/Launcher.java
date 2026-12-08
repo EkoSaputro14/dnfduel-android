@@ -111,8 +111,9 @@ public class Launcher extends Activity {
     TextView status;
     Button play;
     TextView driverName;
+    TextView dlcStatus;
     static final int PICK_ZIP = 1, PICK_FOLDER = 2, PICK_ICON = 3, PICK_MOD = 4, PICK_DRIVER = 5, PICK_BASE = 6, PICK_UPDATE = 7,
-            PICK_KEYS = 8, PREPARE = 9, PICK_EXTRACTED = 10;
+            PICK_KEYS = 8, PREPARE = 9, PICK_EXTRACTED = 10, PICK_DLC_FOLDER = 11, PICK_DLC_FILES = 12;
 
     String t(String spanish, String english) { return Lang.t(spanish, english); }
 
@@ -189,6 +190,21 @@ public class Launcher extends Activity {
                 .putString(update ? "update_name" : "base_name", name).apply();
     }
 
+    boolean saveKeyStream(InputStream in, String nameLower) throws java.io.IOException {
+        String target = nameLower.contains("title") ? "title.keys" : "prod.keys";
+        byte[] buf = new byte[1 << 20];
+        int n = 0, r;
+        while (in != null && n < buf.length && (r = in.read(buf, n, buf.length - n)) > 0) n += r;
+        String text = new String(buf, 0, n, "UTF-8");
+        if (target.equals("prod.keys") && !text.contains("header_key") && !text.contains("master_key_00")) return false;
+        File f = keysFile(this, target);
+        f.getParentFile().mkdirs();
+        try (OutputStream out = new FileOutputStream(f)) {
+            out.write(buf, 0, n);
+        }
+        return target.equals("prod.keys");
+    }
+
     // prod.keys (and title.keys, when the dump needs it): copied into the app's own storage, never shared or logged.
     void onKeysPicked(Intent data) {
         List<Uri> uris = new ArrayList<>();
@@ -198,20 +214,8 @@ public class Launcher extends Activity {
         else if (data.getData() != null) uris.add(data.getData());
         boolean prod = false;
         for (Uri uri : uris) {
-            String name = displayName(uri).toLowerCase(Locale.ROOT);
-            String target = name.contains("title") ? "title.keys" : "prod.keys";
             try (InputStream in = getContentResolver().openInputStream(uri)) {
-                byte[] buf = new byte[1 << 20];
-                int n = 0, r;
-                while (in != null && n < buf.length && (r = in.read(buf, n, buf.length - n)) > 0) n += r;
-                String text = new String(buf, 0, n, "UTF-8");
-                if (target.equals("prod.keys") && !text.contains("header_key") && !text.contains("master_key_00")) continue;
-                File f = keysFile(this, target);
-                f.getParentFile().mkdirs();
-                try (OutputStream out = new FileOutputStream(f)) {
-                    out.write(buf, 0, n);
-                }
-                prod |= target.equals("prod.keys");
+                prod |= saveKeyStream(in, displayName(uri).toLowerCase(Locale.ROOT));
             } catch (Exception ignored) {
             }
         }
@@ -519,6 +523,47 @@ public class Launcher extends Activity {
             }
         });
 
+        // DLC (.nsp): decrypt & extract AddOnContent into <data>/aoc/<index>/
+        LinearLayout dlcRow = new LinearLayout(this);
+        dlcRow.setOrientation(LinearLayout.HORIZONTAL);
+        dlcRow.setGravity(Gravity.CENTER_VERTICAL);
+        dlcRow.setPadding(0, dp(4), 0, dp(4));
+        dlcStatus = new TextView(this);
+        dlcStatus.setTextColor(Color.WHITE);
+        dlcRow.addView(dlcStatus, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        Button dlcImport = new Button(this);
+        dlcImport.setAllCaps(false);
+        dlcImport.setMinWidth(dp(88));
+        dlcImport.setText(t("Importar", "Import"));
+        dlcRow.addView(dlcImport);
+        Button dlcManage = new Button(this);
+        dlcManage.setAllCaps(false);
+        dlcManage.setMinWidth(dp(88));
+        dlcManage.setText(t("Gestionar", "Manage"));
+        dlcRow.addView(dlcManage);
+        dlcImport.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!hasAccess()) {
+                    askAccess();
+                    return;
+                }
+                askImportDlc();
+            }
+        });
+        dlcManage.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!hasAccess()) {
+                    askAccess();
+                    return;
+                }
+                manageDlcs();
+            }
+        });
+        root.addView(dlcRow);
+        showDlc();
+
         addRow(root, t("Icono", "Icon"), t("Elegir imagen", "Choose a picture"), new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -626,8 +671,8 @@ public class Launcher extends Activity {
             }
         });
 
-        // Import already-extracted folders (exefs, romfs, dlc_romfs) from internal storage or microSD card
-        addRow(root, t("Archivos extraídos / DLC", "Extracted files / DLC"), t("Elegir carpeta", "Pick folder"),
+        // Import already-extracted folders (exefs, romfs) from internal storage or microSD card
+        addRow(root, t("Archivos extraídos", "Extracted files"), t("Elegir carpeta", "Pick folder"),
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
@@ -796,6 +841,7 @@ public class Launcher extends Activity {
         }
         updateButtons(getWindow().getDecorView());
         showDriver();
+        showDlc();
         List<String> missing = hasAccess() ? missingData() : new ArrayList<String>();
         if (!hasAccess()) {
             status.setText(t("Hace falta el permiso de acceso a todos los archivos para leer los datos del juego.",
@@ -1186,6 +1232,261 @@ public class Launcher extends Activity {
         else if (request == PICK_MOD) installMod(data.getData());
         else if (request == PICK_ZIP || request == PICK_FOLDER) importSaves(request, data.getData());
         else if (request == PICK_EXTRACTED) importExtractedFolder(data.getData());
+        else if (request == PICK_DLC_FOLDER) importDlcFolder(data.getData());
+        else if (request == PICK_DLC_FILES) importDlcFiles(data);
+    }
+
+    static List<Integer> installedDlcs() {
+        List<Integer> out = new ArrayList<>();
+        File aoc = new File(dataDir(), "aoc");
+        File[] kids = aoc.listFiles();
+        if (kids != null) {
+            for (File k : kids) {
+                if (!k.isDirectory()) continue;
+                try {
+                    int idx = Integer.parseInt(k.getName());
+                    if (idx > 0 && idx < 4096) out.add(idx);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        java.util.Collections.sort(out);
+        return out;
+    }
+
+    void showDlc() {
+        if (dlcStatus == null) return;
+        List<Integer> dlcs = hasAccess() ? installedDlcs() : new ArrayList<Integer>();
+        if (dlcs.isEmpty()) {
+            dlcStatus.setText(t("DLC (.nsp): ninguno", "DLC (.nsp): none"));
+        } else {
+            StringBuilder ids = new StringBuilder();
+            for (int k = 0; k < dlcs.size(); k++) {
+                if (k > 0) ids.append(", ");
+                ids.append(dlcs.get(k));
+            }
+            dlcStatus.setText(String.format(Locale.ROOT, t("DLC (.nsp): %d activos (%s)", "DLC (.nsp): %d active (%s)"),
+                    dlcs.size(), ids.toString()));
+        }
+    }
+
+    void askImportDlc() {
+        new AlertDialog.Builder(this)
+                .setTitle(t("Importar DLC (.nsp)", "Import DLC (.nsp)"))
+                .setMessage(t("Elige la carpeta que contiene tus archivos DLC (.nsp), por ejemplo dnfdueldlc en la microSD, o elige archivos .nsp individuales. Necesita prod.keys.",
+                        "Pick a folder containing your DLC (.nsp) files (for example dnfdueldlc on microSD), or pick individual .nsp files. Requires prod.keys."))
+                .setPositiveButton(t("Elegir carpeta", "Pick folder"), new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_DLC_FOLDER);
+                    }
+                })
+                .setNegativeButton(t("Elegir archivos .nsp", "Pick .nsp files"), new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        pick(PICK_DLC_FILES, "*/*", true);
+                    }
+                })
+                .setNeutralButton(t("Cancelar", "Cancel"), null)
+                .show();
+    }
+
+    static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteRecursive(k);
+        f.delete();
+    }
+
+    void manageDlcs() {
+        final List<Integer> dlcs = installedDlcs();
+        if (dlcs.isEmpty()) {
+            tell(t("DLC (.nsp)", "DLC (.nsp)"), t("Todavía no hay DLC instalados en DNF Duel/aoc/.",
+                    "No DLC installed in DNF Duel/aoc/ yet."));
+            return;
+        }
+        String[] labels = new String[dlcs.size()];
+        final boolean[] keep = new boolean[dlcs.size()];
+        for (int k = 0; k < dlcs.size(); k++) {
+            labels[k] = "DLC #" + dlcs.get(k) + " (aoc/" + dlcs.get(k) + ")";
+            keep[k] = true;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(t("DLC instalados (desmarca para quitar)", "Installed DLC (uncheck to remove)"))
+                .setMultiChoiceItems(labels, keep, new DialogInterface.OnMultiChoiceClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which, boolean checked) {
+                        keep[which] = checked;
+                    }
+                })
+                .setPositiveButton(t("Aplicar", "Apply"), new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        File aoc = new File(dataDir(), "aoc");
+                        for (int k = 0; k < dlcs.size(); k++) {
+                            if (!keep[k]) deleteRecursive(new File(aoc, String.valueOf(dlcs.get(k))));
+                        }
+                        showDlc();
+                    }
+                })
+                .setNegativeButton(t("Cancelar", "Cancel"), null)
+                .show();
+    }
+
+    void startDlcImport(final List<ParcelFileDescriptor> pfds, final List<String> names) {
+        final File keys = keysFile(this, "prod.keys");
+        final File titleKeys = keysFile(this, "title.keys");
+        final File data = dataDir();
+        final AlertDialog wait = new AlertDialog.Builder(this).setTitle("DLC (.nsp)")
+                .setMessage(t("Importando DLC…", "Importing DLC…")).setCancelable(false).show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int[] imported = null;
+                String err = null;
+                try {
+                    data.mkdirs();
+                    int[] rawFds = new int[pfds.size()];
+                    for (int i = 0; i < pfds.size(); i++) rawFds[i] = pfds.get(i).getFd();
+                    String[] nameArr = names.toArray(new String[0]);
+                    imported = Importer.runDlc(rawFds, nameArr, keys.getPath(),
+                            titleKeys.exists() ? titleKeys.getPath() : "", data.getPath());
+                    if (imported == null) err = Importer.error();
+                } catch (Exception e) {
+                    err = String.valueOf(e.getMessage());
+                } finally {
+                    for (ParcelFileDescriptor pfd : pfds) {
+                        try {
+                            pfd.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                final int[] res = imported;
+                final String failed = err;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isDestroyed()) return;
+                        wait.dismiss();
+                        showDlc();
+                        if (res == null) {
+                            tell(t("Error al importar DLC", "DLC import failed"), failed != null ? failed : "Unknown error");
+                        } else {
+                            StringBuilder ids = new StringBuilder();
+                            for (int k = 0; k < res.length; k++) {
+                                if (k > 0) ids.append(", ");
+                                ids.append(res[k]);
+                            }
+                            tell(t("DLC importados", "DLC imported"),
+                                    String.format(Locale.ROOT, t("%d DLC importados (índices: %s).\nSe cargarán al iniciar el juego.",
+                                            "%d DLC imported (indices: %s).\nThey will load next time you start the game."),
+                                            res.length, ids.toString()));
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    void importDlcFolder(Uri tree) {
+        File dir = treeToRealDir(tree);
+        if (dir == null || !dir.canRead()) {
+            tell(t("Carpeta no accesible", "Folder not accessible"),
+                    t("Asegúrate de conceder acceso a todos los archivos e inténtalo de nuevo.",
+                            "Make sure All Files Access is granted and try again."));
+            return;
+        }
+        File[] files = dir.listFiles();
+        List<File> nsps = new ArrayList<>();
+        if (files != null) {
+            for (File f : files) {
+                if (!f.isFile()) continue;
+                String lower = f.getName().toLowerCase(Locale.ROOT);
+                if (lower.endsWith(".nsp")) {
+                    nsps.add(f);
+                } else if (("prod.keys".equals(lower) && !hasKeys())
+                        || ("title.keys".equals(lower) && !keysFile(this, "title.keys").exists())) {
+                    try (InputStream in = new java.io.FileInputStream(f)) {
+                        saveKeyStream(in, lower);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        if (nsps.isEmpty()) {
+            tell(t("Sin archivos DLC", "No DLC files found"),
+                    t("No se encontraron archivos .nsp en esa carpeta.", "No .nsp files were found in that folder."));
+            return;
+        }
+        if (!hasKeys()) {
+            tell(t("Falta prod.keys", "prod.keys missing"),
+                    t("Primero elige tu prod.keys o ponlo junto a los DLC (.nsp).",
+                            "Choose your prod.keys first or place it next to the DLC (.nsp) files."));
+            return;
+        }
+        List<ParcelFileDescriptor> pfds = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        try {
+            for (File f : nsps) {
+                pfds.add(ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY));
+                names.add(f.getName());
+            }
+        } catch (Exception e) {
+            for (ParcelFileDescriptor pfd : pfds) {
+                try {
+                    pfd.close();
+                } catch (Exception ignored) {
+                }
+            }
+            tell(t("Error al importar DLC", "DLC import failed"), String.valueOf(e.getMessage()));
+            return;
+        }
+        startDlcImport(pfds, names);
+    }
+
+    void importDlcFiles(Intent data) {
+        if (!hasKeys()) {
+            tell(t("Falta prod.keys", "prod.keys missing"),
+                    t("Primero elige tu prod.keys con el botón Claves (prod.keys).",
+                            "Choose your prod.keys first using the Keys (prod.keys) button."));
+            return;
+        }
+        List<Uri> uris = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int k = 0; k < clip.getItemCount(); k++) uris.add(clip.getItemAt(k).getUri());
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        List<ParcelFileDescriptor> pfds = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        try {
+            for (Uri uri : uris) {
+                String name = displayName(uri);
+                if (!name.toLowerCase(Locale.ROOT).endsWith(".nsp")) continue;
+                ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
+                if (pfd != null) {
+                    pfds.add(pfd);
+                    names.add(name);
+                }
+            }
+        } catch (Exception e) {
+            for (ParcelFileDescriptor pfd : pfds) {
+                try {
+                    pfd.close();
+                } catch (Exception ignored) {
+                }
+            }
+            tell(t("Error al importar DLC", "DLC import failed"), String.valueOf(e.getMessage()));
+            return;
+        }
+        if (pfds.isEmpty()) {
+            tell(t("Sin archivos DLC", "No DLC files selected"),
+                    t("Elige uno o más archivos .nsp de DLC.", "Select one or more DLC .nsp files."));
+            return;
+        }
+        startDlcImport(pfds, names);
     }
 
     static File treeToRealDir(Uri tree) {
@@ -1201,15 +1502,10 @@ public class Launcher extends Activity {
     }
 
     static void scanExtractedDir(File dir, int depth, File[] out) {
-        // out[0] = exefs, out[1] = romfs, out[2] = dlc
+        // out[0] = exefs, out[1] = romfs
         if (dir == null || !dir.isDirectory() || depth > 2) return;
-        String name = dir.getName().toLowerCase(Locale.ROOT);
         if (out[0] == null && new File(dir, "main").isFile() && new File(dir, "sdk").isFile()) out[0] = dir;
         if (out[1] == null && new File(dir, "RED/Content/Paks/pakchunk0-Switch.pak").isFile()) out[1] = dir;
-        if (out[2] == null && ((name.contains("dlc") || name.equals("aoc")) && dir.listFiles() != null
-                && dir.listFiles().length > 0 || new File(dir, "data500.cpk").isFile())) {
-            out[2] = dir;
-        }
         File[] kids = dir.listFiles();
         if (kids == null) return;
         for (File k : kids) {
@@ -1225,12 +1521,12 @@ public class Launcher extends Activity {
                             "Make sure All Files Access is granted and try again."));
             return;
         }
-        File[] found = new File[3]; // exefs, romfs, dlc
+        File[] found = new File[2]; // exefs, romfs
         scanExtractedDir(picked, 0, found);
-        if (found[0] == null && found[1] == null && found[2] == null) {
+        if (found[0] == null && found[1] == null) {
             tell(t("Sin archivos válidos", "No game files found"),
-                    t("Elige la carpeta que contiene exefs (main, sdk), romfs (RED/Content/Paks/pakchunk0-Switch.pak) o dlc_romfs.",
-                            "Pick the folder containing exefs (main, sdk), romfs (RED/Content/Paks/pakchunk0-Switch.pak), or dlc_romfs."));
+                    t("Elige la carpeta que contiene exefs (main, sdk) o romfs (RED/Content/Paks/pakchunk0-Switch.pak).",
+                            "Pick the folder containing exefs (main, sdk) or romfs (RED/Content/Paks/pakchunk0-Switch.pak)."));
             return;
         }
         File data = dataDir();
@@ -1248,7 +1544,6 @@ public class Launcher extends Activity {
         }
         if (found[0] != null) paths.put("exefs", found[0].getAbsolutePath());
         if (found[1] != null) paths.put("romfs", found[1].getAbsolutePath());
-        if (found[2] != null) paths.put("dlc", found[2].getAbsolutePath());
         try (FileWriter fw = new FileWriter(cfg)) {
             for (Map.Entry<String, String> e : paths.entrySet()) {
                 fw.write(e.getKey() + "=" + e.getValue() + "\n");
@@ -1273,7 +1568,6 @@ public class Launcher extends Activity {
         StringBuilder msg = new StringBuilder();
         if (found[0] != null) msg.append("exefs: ").append(found[0].getAbsolutePath()).append('\n');
         if (found[1] != null) msg.append("romfs: ").append(found[1].getAbsolutePath()).append('\n');
-        if (found[2] != null) msg.append("dlc: ").append(found[2].getAbsolutePath()).append('\n');
         tell(t("Carpeta vinculada (sin copiar)", "Folder linked (zero-copy)"), msg.toString().trim());
     }
 

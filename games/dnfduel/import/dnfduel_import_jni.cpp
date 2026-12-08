@@ -114,6 +114,31 @@ int run_shaders_only(const std::string& /*romfs_data_dir*/, const std::string& m
     return init_spirv_dir(id, "extracted", "extracted", data_dir);
 }
 
+int run_dlc(const std::vector<int>& nsp_fds, const std::vector<std::string>& nsp_names, const std::string& keys,
+            const std::string& title_keys, const std::string& data_dir, std::vector<int>& imported_indices) {
+    g_cancel = false;
+    set_error("");
+    std::vector<nxi::InputFile> in;
+    for (size_t i = 0; i < nsp_fds.size() && i < nsp_names.size(); i++) {
+        if (nsp_fds[i] >= 0) in.push_back({nsp_names[i], nsp_fds[i]});
+    }
+    int kfd = open(keys.c_str(), O_RDONLY | O_CLOEXEC);
+    if (kfd < 0) return fail("cannot read prod.keys");
+    in.push_back({"prod.keys", kfd});
+    int tfd = title_keys.empty() ? -1 : open(title_keys.c_str(), O_RDONLY | O_CLOEXEC);
+    if (tfd >= 0) in.push_back({"title.keys", tfd});
+    nxi::Options opt;
+    opt.out_dir = data_dir;
+    opt.title_id = 0;
+    opt.cancel = &g_cancel;
+    std::string err;
+    int rc = nxi::run_import_dlc(in, opt, imported_indices, err);
+    close(kfd);
+    if (tfd >= 0) close(tfd);
+    if (rc != 0) return fail(err);
+    return 0;
+}
+
 }  // namespace
 
 extern "C" {
@@ -131,6 +156,35 @@ JNIEXPORT jint JNICALL Java_io_github_dnfduelrecomp_Importer_runShaders(JNIEnv* 
                                                                          jstring work_dir, jint jobs) {
     return run_shaders_only(jstr(env, romfs_data_dir), jstr(env, main_path), jstr(env, data_dir), jstr(env, work_dir),
                             jobs);
+}
+
+JNIEXPORT jintArray JNICALL Java_io_github_dnfduelrecomp_Importer_runDlc(JNIEnv* env, jclass, jintArray nsp_fds,
+                                                                        jobjectArray nsp_names, jstring keys,
+                                                                        jstring title_keys, jstring data_dir) {
+    jsize n = nsp_fds ? env->GetArrayLength(nsp_fds) : 0;
+    jsize m = nsp_names ? env->GetArrayLength(nsp_names) : 0;
+    jsize count = n < m ? n : m;
+    std::vector<jint> raw_fds(size_t(count > 0 ? count : 0));
+    if (count > 0) env->GetIntArrayRegion(nsp_fds, 0, count, raw_fds.data());
+    std::vector<int> fds;
+    std::vector<std::string> names;
+    fds.reserve(size_t(count > 0 ? count : 0));
+    names.reserve(size_t(count > 0 ? count : 0));
+    for (jsize i = 0; i < count; i++) {
+        auto js = static_cast<jstring>(env->GetObjectArrayElement(nsp_names, i));
+        fds.push_back(int(raw_fds[size_t(i)]));
+        names.push_back(jstr(env, js));
+        env->DeleteLocalRef(js);
+    }
+    std::vector<int> imported;
+    if (run_dlc(fds, names, jstr(env, keys), jstr(env, title_keys), jstr(env, data_dir), imported) != 0) {
+        return nullptr;
+    }
+    jintArray out = env->NewIntArray(jsize(imported.size()));
+    if (!out) return nullptr;
+    std::vector<jint> jidx(imported.begin(), imported.end());
+    if (!jidx.empty()) env->SetIntArrayRegion(out, 0, jsize(jidx.size()), jidx.data());
+    return out;
 }
 
 JNIEXPORT jintArray JNICALL Java_io_github_dnfduelrecomp_Importer_progress(JNIEnv* env, jclass) {
