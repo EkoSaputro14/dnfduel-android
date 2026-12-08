@@ -116,7 +116,7 @@ struct Upload {
 constexpr VkBufferUsageFlags kUploadUsage =
     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
 Upload upload_alloc(uint64_t size, uint64_t align);
 // nvn_frames.cpp: a buffer of its own for one big texture upload, freed when the submit being recorded retires.
 Upload staging_alloc(uint64_t size);
@@ -224,6 +224,7 @@ FrameTimes& frame_times();
 void frame_log(uint64_t frames);  // the mode's counters, with the timing log
 void free_retired_images(uint64_t completed);
 void grave_image(std::shared_ptr<GpuImage> image);
+void grave_buffer_view(VkBufferView view);
 // A GPU-written image of a destroyed texture with the same memory and shape (nvn_frames.cpp), or null.
 std::shared_ptr<GpuImage> reuse_image(const Texture& t);  // images of textures destroyed before submit `completed` + 1
 

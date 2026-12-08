@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 #include "nvn_draw_state.h"
 #include "nvn_ultrawide.h"
@@ -157,7 +158,7 @@ struct HandleSlot {
 };
 constexpr uint32_t kHandleSlots = 2048;  // a course frame names a few hundred handles
 HandleSlot g_handle_slots[kHandleSlots];
-uint64_t g_handle_generation = 1, g_handle_mark = 0;
+uint64_t g_handle_generation = 1, g_handle_mark = 0, g_handle_epoch = 0;
 uint32_t g_handle_used = 0;
 uint64_t g_handle_hits = 0, g_handle_misses = 0, g_sets_skipped = 0;
 
@@ -168,7 +169,9 @@ void handles_reset() { g_handle_generation++, g_handle_used = 0; }
 HandleSlot* handle_slot(uint64_t handle) {
     uint64_t mark = t_replay_mark;
     if (!mark || draw_slow(kSlowHandles)) return nullptr;
-    if (mark != g_handle_mark || g_handle_used > kHandleSlots / 2) handles_reset(), g_handle_mark = mark;
+    const uint64_t ep = current_epoch();
+    if (mark != g_handle_mark || ep != g_handle_epoch || g_handle_used > kHandleSlots / 2)
+        handles_reset(), g_handle_mark = mark, g_handle_epoch = ep;
     handle &= 0xFFFFFFFFull;  // 20 bits of texture id, 12 of sampler id
     uint64_t tp = g_state.texture_pool, sp = g_state.sampler_pool;
     uint64_t h = (handle + 1) * 0x9E3779B97F4A7C15ull ^ tp * 0xC2B2AE3D27D4EB4Full ^ sp * 0x165667B19E3779F9ull;
@@ -408,6 +411,112 @@ void texture_for(uint64_t handle, uint64_t& texture, SamplerInfo& sampler, ViewI
 // gather_textures left them), storage images (set 3). Records uploads and layout changes, so it runs outside render
 // passes when textures or images need them. A set is allocated when its first binding is written: the sets no stage
 // declares anything in (usually two of the four) are neither allocated nor bound.
+std::map<std::tuple<VkBuffer, uint64_t, uint64_t, VkFormat>, VkBufferView> g_submit_bviews;
+std::map<std::tuple<VkBuffer, uint64_t, uint64_t, VkFormat>, VkBufferView> g_cached_bviews;
+struct TexelViewKey {
+    uint64_t tex;
+    uint32_t fmt;
+    bool operator==(const TexelViewKey& o) const { return tex == o.tex && fmt == o.fmt; }
+};
+struct TexelViewHash {
+    size_t operator()(const TexelViewKey& k) const { return size_t((k.tex * 0x9E3779B97F4A7C15ull) ^ k.fmt); }
+};
+std::unordered_map<TexelViewKey, VkBufferView, TexelViewHash> g_submit_texel_views;
+
+bool uniform_texel_ok(VkFormat fmt) {
+    if (fmt == VK_FORMAT_UNDEFINED) return false;
+    const uint32_t idx = uint32_t(fmt);
+    if (idx < 256) {
+        static uint8_t fast[256] = {};
+        if (fast[idx]) return fast[idx] == 2;
+        VkFormatProperties fp{};
+        p_vkGetPhysicalDeviceFormatProperties(vk_physical(), fmt, &fp);
+        const bool ok = (fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) != 0;
+        fast[idx] = ok ? 2 : 1;
+        return ok;
+    }
+    static std::map<VkFormat, bool> cache;
+    auto it = cache.find(fmt);
+    if (it != cache.end()) return it->second;
+    VkFormatProperties fp{};
+    p_vkGetPhysicalDeviceFormatProperties(vk_physical(), fmt, &fp);
+    return cache.emplace(fmt, (fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) != 0).first->second;
+}
+
+VkBufferView texel_buffer_view(VkCommandBuffer cb, uint64_t texture, const ViewInfo& view, const ImageShape& shape) {
+    Texture* t = texture ? get<Texture>(texture) : nullptr;
+    if (!t || !t->memory || !t->width) return dummy_texel_view(shape);
+    uint32_t nvn_fmt = view.format ? view.format : t->format;
+    VkFormat fmt = vk_format(nvn_fmt);
+    if (!uniform_texel_ok(fmt)) {
+        fmt = texel_buffer_format(shape);
+        if (!uniform_texel_ok(fmt)) return dummy_texel_view(shape);
+    }
+    static uint64_t min_align = 0;
+    static uint32_t max_elems = 0;
+    if (!max_elems) {
+        VkPhysicalDeviceProperties props{};
+        p_vkGetPhysicalDeviceProperties(vk_physical(), &props);
+        min_align = std::max<uint64_t>(16, props.limits.minTexelBufferOffsetAlignment);
+        max_elems = props.limits.maxTexelBufferElements ? props.limits.maxTexelBufferElements : 65536u;
+    }
+    uint32_t bw = 1, bh = 1, nvn_bpp = 0;
+    format_block(nvn_fmt, bw, bh, nvn_bpp);
+    uint64_t bpp = vk_block_bytes(fmt);
+    if (!bpp) bpp = nvn_bpp ? nvn_bpp : 16;
+    uint64_t bytes = t->storage_size ? t->storage_size : uint64_t(t->width) * bpp;
+    bytes = std::min<uint64_t>(bytes, uint64_t(max_elems) * bpp);
+    bytes -= (bytes % bpp);
+    if (bytes < bpp) return dummy_texel_view(shape);
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(t->memory);
+    bool overlaps = written_overlaps(p, bytes);
+    if (!overlaps) {
+        if (auto tv_it = g_submit_texel_views.find({texture, nvn_fmt}); tv_it != g_submit_texel_views.end())
+            return tv_it->second;
+    }
+    Upload u{};
+    bool from_written = written_read(cb, p, bytes, bytes, min_align, u);
+    if (!from_written) {
+        g_upload_kind = kUploadBlock;
+        u = dedup_upload(p, bytes, bytes, min_align);
+        g_upload_kind = kUploadOther;
+    }
+    if (!u.buffer) return dummy_texel_view(shape);
+    auto key = std::make_tuple(u.buffer, u.offset, bytes, fmt);
+    const bool cached_buf = is_cached_buffer(u.buffer);
+    if (cached_buf) {
+        if (auto cit = g_cached_bviews.find(key); cit != g_cached_bviews.end()) {
+            if (!overlaps && !from_written) g_submit_texel_views[{texture, nvn_fmt}] = cit->second;
+            return cit->second;
+        }
+    } else {
+        if (auto it = g_submit_bviews.find(key); it != g_submit_bviews.end()) {
+            if (!overlaps && !from_written) g_submit_texel_views[{texture, nvn_fmt}] = it->second;
+            return it->second;
+        }
+    }
+    VkBufferViewCreateInfo vi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+    vi.buffer = u.buffer;
+    vi.format = fmt;
+    vi.offset = u.offset;
+    vi.range = bytes;
+    VkBufferView bv = VK_NULL_HANDLE;
+    if (p_vkCreateBufferView(vk_device(), &vi, nullptr, &bv) != VK_SUCCESS || !bv) return dummy_texel_view(shape);
+    if (cached_buf && g_cached_bviews.size() < 4096) {
+        g_cached_bviews[key] = bv;
+    } else {
+        grave_buffer_view(bv);
+        g_submit_bviews[key] = bv;
+    }
+    if (!overlaps && !from_written) g_submit_texel_views[{texture, nvn_fmt}] = bv;
+    static int logged = 0;
+    if (logged++ < 10) {
+        log("nvn: texel_buffer_view tex=%llx target=%u w=%u nvn=%#x vk=%d bytes=%llu",
+            (unsigned long long)texture, t->target, t->width, nvn_fmt, int(fmt), (unsigned long long)bytes);
+    }
+    return bv;
+}
+
 void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shaders, const ProgramLayout& layout) {
     Descriptors& d = g_sets;
     if (draw_slow(kSlowScratch))
@@ -505,7 +614,17 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                         }
                     }
                     bool indexed = b.set == 0 && b.binding < 64 && (dynamic_uniform_bindings(s) >> b.binding & 1);
-                    info = buffer_of(cb, p, p ? std::min<uint64_t>(r.size, 0x10000) : 0, pad_min(indexed ? 0x10000 : 0x1000));
+                    if (g_slice_z_override >= 0 && s->stage == ShaderStage::Vertex && b.nvn.index == 0) {
+                        uint64_t sz = p ? std::min<uint64_t>(r.size, 0x10000) : 16;
+                        if (sz < 4) sz = 16;
+                        std::vector<uint8_t> tmp(sz, 0);
+                        if (p && r.size) std::memcpy(tmp.data(), p, std::min<uint64_t>(r.size, sz));
+                        uint32_t z = uint32_t(g_slice_z_override);
+                        std::memcpy(tmp.data(), &z, 4);
+                        info = buffer_of(cb, tmp.data(), sz, pad_min(indexed ? 0x10000 : 0x1000), false, false);
+                    } else {
+                        info = buffer_of(cb, p, p ? std::min<uint64_t>(r.size, 0x10000) : 0, pad_min(indexed ? 0x10000 : 0x1000));
+                    }
                     break;
                 }
                 case NvnSource::StorageBuffer: {
@@ -545,8 +664,8 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
             writes.push_back(w);
         }
     }
-    auto push_texel_write = [&](uint32_t set, uint32_t binding, VkDescriptorType type, const ImageShape& shape) {
-        buffer_views.push_back(dummy_texel_view(shape));
+    auto push_texel_write = [&](uint32_t set, uint32_t binding, VkDescriptorType type, VkBufferView bv) {
+        buffer_views.push_back(bv);
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = set_of(set);
         w.dstBinding = binding;
@@ -560,7 +679,8 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         auto [s, b] = t.bindings[k];
         const ResolvedTexture r = k < t.resolved.size() ? t.resolved[k] : ResolvedTexture{};
         if (b->type == DescriptorType::UniformTexelBuffer) {
-            push_texel_write(2, b->binding, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, b->image);
+            push_texel_write(2, b->binding, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                             texel_buffer_view(cb, r.texture, r.view, b->image));
             continue;
         }
         VkDescriptorImageInfo ii{};
@@ -582,7 +702,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         for (const DescriptorBinding& b : s->refl.bindings) {
             if (b.set != 3) continue;
             if (b.type == DescriptorType::StorageTexelBuffer) {
-                push_texel_write(3, b.binding, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, b.image);
+                push_texel_write(3, b.binding, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, dummy_texel_view(b.image));
                 continue;
             }
             uint64_t handle = b.nvn.source == NvnSource::ImageBinding && b.nvn.index >= 0 && b.nvn.index < 16
@@ -755,7 +875,8 @@ bool draw_inputs_shared(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, 
 }
 
 void sets_begin_submit() {
-    handles_reset();
+    g_submit_bviews.clear();
+    g_submit_texel_views.clear();
     g_set_generation++, g_set_used = 0, g_set_arena.clear();
     g_support_used = g_constants_used = 0;
 }

@@ -33,6 +33,7 @@ namespace {
 
 constexpr uint64_t kBlock = 16ull << 20;  // bytes per memory block
 constexpr uint64_t kAlign = 256;          // every copy: the largest buffer offset alignment Vulkan allows
+constexpr uint64_t kMinCopy = 512;        // smaller uploads go straight into the ring (cheaper than hashing)
 constexpr uint64_t kMaxCopy = 4ull << 20; // larger ranges stay in the ring (one copy per submit)
 constexpr uint64_t kStaleSubmits = 600;   // a copy no submit bound for this long is freed (~200 frames)
 constexpr uint32_t kStableSeen = 2;       // the same bytes this many times in a row before they get a copy here
@@ -56,7 +57,9 @@ std::vector<Slot> g_free[kClasses];  // free slots per size class
 struct Seen {
     uint64_t size = 0, hash = 0;
     uint32_t count = 0;
-    uint64_t submit = 0;  // g_submits when last seen
+    uint32_t churn = 0;       // consecutive hash changes on dynamic buffers
+    uint64_t submit = 0;      // g_submits when last seen
+    uint64_t skip_until = 0;  // dynamic address backoff: skip hashing until this submit
 };
 std::unordered_map<const uint8_t*, Seen> g_seen;
 
@@ -87,8 +90,8 @@ struct {
 
 bool on() {
     static const bool v = [] {
-        const char* e = std::getenv("NX_BUFFER_CACHE");  // off until measured on the tablet
-        return e && e[0] == '1';
+        const char* e = std::getenv("NX_BUFFER_CACHE");  // NX_BUFFER_CACHE=0: off
+        return !(e && e[0] == '0');
     }();
     return v;
 }
@@ -190,38 +193,60 @@ void cache_begin_submit() {
 }
 
 bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, Upload& out) {
-    if (!on() || !p || !size || padded > kMaxCopy || align > kAlign) return false;
-    const uint64_t t0 = plat::monotonic_ns();
-    uint64_t h = hash_memory(p, size);  // whole 8-byte words: the last size % 8 bytes go in here
-    for (uint64_t k = size & ~7ull; k < size; k++) h = (h ^ p[k]) * 0x100000001B3ull;
-    g_stats_cache.hash_ns += plat::monotonic_ns() - t0;
+    if (!on() || !p || size < kMinCopy || padded > kMaxCopy || align > kAlign) return false;
+    static const bool time_hash = std::getenv("NX_BUFFER_CACHE_TIMING") != nullptr;
+    auto hash_buf = [&]() {
+        const uint64_t t0 = time_hash ? plat::monotonic_ns() : 0;
+        uint64_t h = hash_memory(p, size);  // whole 8-byte words: the last size % 8 bytes go in here
+        for (uint64_t k = size & ~7ull; k < size; k++) h = (h ^ p[k]) * 0x100000001B3ull;
+        if (time_hash) g_stats_cache.hash_ns += plat::monotonic_ns() - t0;
+        return h;
+    };
     const uint64_t serial = frame_recording_serial();
     auto it = g_entries.find(p);
     if (it != g_entries.end()) {
         Entry& e = it->second;
-        if (e.size == size && e.padded == padded && e.hash == h) {
-            // NX_BUFFER_CACHE_VERIFY=1: every hit compared with the guest bytes (slow: the copy is uncached memory).
-            static const bool verify = std::getenv("NX_BUFFER_CACHE_VERIFY") != nullptr;
-            if (verify && std::memcmp(g_blocks[e.block].ptr + e.offset, p, size) != 0) {
-                static int said = 0;
-                if (said++ < 20) log("nvn: buffer cache: a hit differs from the guest bytes (%llu bytes at %p)",
-                                     (unsigned long long)size, (const void*)p);
-                g_stats_cache.wrong++;
+        if (e.size == size && e.padded == padded) {
+            const uint64_t h = hash_buf();
+            if (e.hash == h) {
+                // NX_BUFFER_CACHE_VERIFY=1: every hit compared with the guest bytes (slow: the copy is uncached memory).
+                static const bool verify = std::getenv("NX_BUFFER_CACHE_VERIFY") != nullptr;
+                if (verify && std::memcmp(g_blocks[e.block].ptr + e.offset, p, size) != 0) {
+                    static int said = 0;
+                    if (said++ < 20) log("nvn: buffer cache: a hit differs from the guest bytes (%llu bytes at %p)",
+                                         (unsigned long long)size, (const void*)p);
+                    g_stats_cache.wrong++;
+                }
+                e.serial = std::max(e.serial, serial), e.seen = g_submits;
+                g_stats_cache.hits++, g_stats_cache.hit_bytes += padded;
+                out = {g_blocks[e.block].buffer, e.offset, g_blocks[e.block].ptr + e.offset};
+                return true;
             }
-            e.serial = std::max(e.serial, serial), e.seen = g_submits;
-            g_stats_cache.hits++, g_stats_cache.hit_bytes += padded;
-            out = {g_blocks[e.block].buffer, e.offset, g_blocks[e.block].ptr + e.offset};
-            return true;
         }
         retire(e);  // read by the submits up to e.serial: freed after them
         g_entries.erase(it);
+        Seen& s = g_seen[p];
+        s.count = 0, s.churn = 1, s.submit = g_submits, s.skip_until = g_submits + 30;
+        g_stats_cache.unstable++;
+        return false;
     }
-    // Not cached: a copy here only once the bytes stayed the same for kStableSeen submits in a row.
-    Seen& seen = g_seen[p];
-    if (seen.size == size && seen.hash == h && seen.submit + kSeenGap >= g_submits)
+    // Not cached: cool down rapidly changing dynamic addresses so we do not re-hash them every submit.
+    auto sit = g_seen.find(p);
+    if (sit != g_seen.end() && g_submits < sit->second.skip_until) {
+        g_stats_cache.unstable++;
+        return false;
+    }
+    const uint64_t h = hash_buf();
+    Seen& seen = sit != g_seen.end() ? sit->second : g_seen[p];
+    if (seen.size == size && seen.hash == h && seen.submit + kSeenGap >= g_submits) {
         seen.count++;
-    else
+        seen.churn = 0;
+    } else {
+        if (seen.submit && seen.submit + kSeenGap >= g_submits) seen.churn++;
+        else seen.churn = 0;
         seen.count = 1;
+        if (seen.churn >= 2) seen.skip_until = g_submits + 60;
+    }
     seen.size = size, seen.hash = h, seen.submit = g_submits;
     if (seen.count < kStableSeen) {
         g_stats_cache.unstable++;
@@ -256,6 +281,12 @@ void cache_log() {
             double(s.hash_ns) / 1e6, g_entries.size(), double(g_used) / 1e6, size_t(g_blocks.size() * kBlock >> 20),
             s.wrong ? "; HITS THAT DIFFER (NX_BUFFER_CACHE_VERIFY)" : "");
     s = {};
+}
+
+bool is_cached_buffer(VkBuffer buf) {
+    for (const Block& b : g_blocks)
+        if (b.buffer == buf) return true;
+    return false;
 }
 
 }  // namespace nx::nvn::replay

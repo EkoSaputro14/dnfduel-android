@@ -293,6 +293,33 @@ void GetSixAxisSensorStates(CPU& c) {
     }
 }
 
+void GetNpadStateDisconnected(CPU& c) {
+    if (c.x[0]) {
+        std::memset(reinterpret_cast<void*>(c.x[0]), 0, 0x28);
+        st<int64_t>(c.x[0], int64_t(++g_sampling));
+    }
+}
+
+void GetNpadControllerColorSingle(CPU& c) {
+    if (c.x[0]) {
+        st<uint32_t>(c.x[0], 0xff323232u);
+        st<uint32_t>(c.x[0] + 4, 0xffffffffu);
+    }
+    c.x[0] = 0;
+}
+
+void GetNpadControllerColorSplit(CPU& c) {
+    if (c.x[0]) {
+        st<uint32_t>(c.x[0], 0xff323232u);
+        st<uint32_t>(c.x[0] + 4, 0xffffffffu);
+    }
+    if (c.x[1]) {
+        st<uint32_t>(c.x[1], 0xff323232u);
+        st<uint32_t>(c.x[1] + 4, 0xffffffffu);
+    }
+    c.x[0] = 0;
+}
+
 }  // namespace
 
 NX_HLE("_ZN2nn3hid14InitializeNpadEv", noop);
@@ -304,6 +331,12 @@ NX_HLE("_ZN2nn3hid15GetNpadStyleSetERKj", GetNpadStyleSet);
 NX_HLE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj", GetNpadState);
 NX_HLE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", GetNpadState);
 NX_HLE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", GetNpadState);
+NX_HLE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", GetNpadStateDisconnected);
+NX_HLE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", GetNpadStateDisconnected);
+NX_HLE("_ZN2nn3hid18GetNpadJoyHoldTypeEv", zero);
+NX_HLE("_ZN2nn3hid22GetNpadControllerColorEPNS0_19NpadControllerColorERKj", GetNpadControllerColorSingle);
+NX_HLE("_ZN2nn3hid22GetNpadControllerColorEPNS0_19NpadControllerColorES2_RKj", GetNpadControllerColorSplit);
+NX_HLE("_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE", noop);
 NX_HLE("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", GetVibrationDeviceHandles);
 NX_HLE("_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE", noop);
 NX_HLE("_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE", noop);

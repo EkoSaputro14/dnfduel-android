@@ -125,6 +125,12 @@ void place(int role) {
     const Cpus& c = cpus();
     int mode = affinity_mode();
     if (!mode || c.clusters < 2) return;
+    if (!std::getenv("NX_AFFINITY")) {
+        int fast = 0;
+        for (int cl : c.cluster)
+            if (cl > 0) fast++;
+        if (fast < 4) return;  // 6+2 SoCs: let CFS balance across all cores instead of contending on 2 big cores
+    }
     cpu_set_t set;
     CPU_ZERO(&set);
     int top = c.clusters - 1;
@@ -194,6 +200,10 @@ void place_fast_cores() {
     const Cpus& c = cpus();
     int mode = affinity_mode();
     if (!mode || c.clusters < 2) return;
+    int fast = 0;
+    for (int cl : c.cluster)
+        if (cl > 0) fast++;
+    if (fast < 4) return;  // 6+2 SoCs: keep worker/background threads on all cores instead of starving 2 big cores
     cpu_set_t set;
     CPU_ZERO(&set);
     for (size_t k = 0; k < c.cluster.size(); k++) {

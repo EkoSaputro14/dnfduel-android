@@ -19,18 +19,24 @@ namespace nx {
 
 using namespace kstate;
 
+static bool readable_mem(uint64_t a, uint64_t bytes) {
+    if (!a || (a & 3) != 0) return false;
+    const VmInfo v = vm_query(a);
+    return v.state != kMemFree && v.state != kMemInaccessible && (v.perm & 1) != 0 &&
+           a >= v.addr && a + bytes <= v.addr + v.size;
+}
 static uint32_t load32(uint64_t a) { return __atomic_load_n(reinterpret_cast<uint32_t*>(a), __ATOMIC_SEQ_CST); }
 // Guest call stack from the AArch64 frame records (x29 -> [prev x29, lr]).
 void backtrace(CPU& c) {
     log("  at lr %s", describe(c.x[30]).c_str());
     uint64_t fp = c.x[29];
-    for (int k = 0; k < 24 && fp && (fp & 7) == 0; k++) {
-        const VmInfo v = vm_query(fp);
-        if (v.state == kMemFree) break;
+    for (int k = 0; k < 24 && (fp & 7) == 0 && readable_mem(fp, 16); k++) {
         uint64_t lr = ld<uint64_t>(fp + 8);
         if (!lr) break;
         log("  #%-2d %s  (fp %llx)", k, describe(lr).c_str(), (unsigned long long)fp);
-        fp = ld<uint64_t>(fp);
+        uint64_t next = ld<uint64_t>(fp);
+        if (next <= fp) break;
+        fp = next;
     }
 }
 
@@ -65,7 +71,7 @@ static void report_threads() {
         }
         log("hang: thread %llx (handle %x, entry %s): %s %llx", (unsigned long long)t->id, t->handle,
             describe(t->entry).c_str(), state, (unsigned long long)on);
-        if (on && std::strcmp(state, "waits for mutex") == 0)
+        if (on && std::strcmp(state, "waits for mutex") == 0 && readable_mem(on, 4))
             log("  mutex word %08x (owner handle %x)", load32(on), load32(on) & ~kHandleWaitMask);
         backtrace(t->ctx);
     }
@@ -141,7 +147,7 @@ static void dump_threads() {
         if (!t || !t->started || t->exited) continue;
         std::string chain = describe(t->ctx.x[30]);
         uint64_t fp = t->ctx.x[29];
-        for (int k = 0; k < 12 && fp && (fp & 7) == 0 && fp >= kModuleBase; k++) {
+        for (int k = 0; k < 12 && (fp & 7) == 0 && fp >= kModuleBase && readable_mem(fp, 16); k++) {
             uint64_t lr = ld<uint64_t>(fp + 8);
             if (!lr) break;
             chain += " < " + describe(lr);

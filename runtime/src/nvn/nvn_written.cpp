@@ -405,6 +405,8 @@ void written_clear_buffer(VkCommandBuffer cb, const uint8_t* p, uint64_t size, u
     written_clear_buffer_guest(p, size, value);
 }
 
+static uint64_t g_fetched_gen = 1;
+
 void written_copy_buffer(VkCommandBuffer cb, const uint8_t* src, const uint8_t* dst, uint64_t size) {
     if (!src || !dst || !size) return;
     if (overlapping(src, size).empty()) written_adopt(cb, src, size);
@@ -412,12 +414,14 @@ void written_copy_buffer(VkCommandBuffer cb, const uint8_t* src, const uint8_t* 
     const bool gpu_src = !overlapping(src, size).empty(), gpu_dst = !overlapping(dst, size).empty();
     static uint64_t gpu = 0, cpu = 0;
     if ((gpu + cpu) % 20000 == 0) log("nvn: CopyBufferToBuffer: %llu on the GPU, %llu in guest memory", (unsigned long long)gpu, (unsigned long long)cpu);
+
     if (!gpu_src && !gpu_dst) {  // plain guest memory on both sides: earlier submits' results land first
         cpu++;
         frame_guest_read(src, size, kReadOther);
         frame_guest_read(dst, size, kReadOther);
         std::memmove(const_cast<uint8_t*>(dst), src, size);
         dedup_invalidate(dst, size);
+        g_fetched_gen++;
         return;
     }
     // GPU data on one side: the copy goes into a region for dst (written back like a dispatch's output), in order.
@@ -447,6 +451,14 @@ bool written_indirect(VkCommandBuffer cb, const uint8_t* p) {
     return true;
 }
 
+struct FetchedCache {
+    uint64_t serial = 0, gen = 0;
+    const uint8_t* p = nullptr;
+    uint32_t count = 0, isz = 0, mn = 0, mx = 0;
+};
+constexpr uint32_t kFetchedSlots = 512;
+static FetchedCache g_fetched_cache[kFetchedSlots];
+
 // The vertices [lo, hi] and the last instance a draw fetches; false when unknown (no count, no indices).
 static bool fetched_range(bool indexed, const Cmd& c, uint64_t& lo, uint64_t& hi, uint64_t& inst_lo, uint64_t& inst_hi) {
     uint32_t count = uint32_t(indexed ? c.i[0] : c.i[1]);
@@ -454,12 +466,40 @@ static bool fetched_range(bool indexed, const Cmd& c, uint64_t& lo, uint64_t& hi
     if (indexed) {
         const uint8_t* p = guest_bytes(c.a[0]);
         if (!p) return false;
-        uint32_t isz = index_size(c.mask), restart = isz == 1 ? 0xFF : isz == 2 ? 0xFFFF : 0xFFFFFFFFu;
+        const uint32_t isz = index_size(c.mask);
+        const uint64_t serial = frame_recording_serial();
+        const bool can_cache = !written_overlaps(p, uint64_t(count) * isz);
+        FetchedCache& fc = g_fetched_cache[((uintptr_t(p) >> 4) ^ count ^ (isz << 20)) & (kFetchedSlots - 1)];
         uint32_t mn = UINT32_MAX, mx = 0;
-        for (uint32_t k = 0; k < count; k++) {
-            uint32_t v = isz == 1 ? p[k] : isz == 2 ? reinterpret_cast<const uint16_t*>(p)[k] : reinterpret_cast<const uint32_t*>(p)[k];
-            if (v == restart) continue;
-            mn = std::min(mn, v), mx = std::max(mx, v);
+        if (can_cache && fc.serial == serial && fc.gen == g_fetched_gen && fc.p == p && fc.count == count &&
+            fc.isz == isz) {
+            mn = fc.mn, mx = fc.mx;
+        } else {
+            if (isz == 2) {
+                const uint16_t* w = reinterpret_cast<const uint16_t*>(p);
+                for (uint32_t k = 0; k < count; k++) {
+                    uint32_t v = w[k];
+                    if (v == 0xFFFFu) continue;
+                    mn = v < mn ? v : mn;
+                    mx = v > mx ? v : mx;
+                }
+            } else if (isz == 4) {
+                const uint32_t* w = reinterpret_cast<const uint32_t*>(p);
+                for (uint32_t k = 0; k < count; k++) {
+                    uint32_t v = w[k];
+                    if (v == 0xFFFFFFFFu) continue;
+                    mn = v < mn ? v : mn;
+                    mx = v > mx ? v : mx;
+                }
+            } else {
+                for (uint32_t k = 0; k < count; k++) {
+                    uint32_t v = p[k];
+                    if (v == 0xFFu) continue;
+                    mn = v < mn ? v : mn;
+                    mx = v > mx ? v : mx;
+                }
+            }
+            if (can_cache) fc = {serial, g_fetched_gen, p, count, isz, mn, mx};
         }
         if (mn == UINT32_MAX || int64_t(mn) + c.i[1] < 0) return false;
         lo = uint64_t(int64_t(mn) + c.i[1]), hi = uint64_t(int64_t(mx) + c.i[1]);
@@ -473,9 +513,14 @@ static bool fetched_range(bool indexed, const Cmd& c, uint64_t& lo, uint64_t& hi
 
 bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const Cmd& c, DrawInputs& in) {
     // Vertex buffers: the bound ranges of the streams the vertex shader reads (the pipeline declares no others).
+    bool any_large_stream = false;
     for (const ShaderIo& io : vs->refl.inputs)
-        if (io.location < g_state.attribs.size() && g_state.attribs[io.location].stream < 15)
-            in.used |= 1u << g_state.attribs[io.location].stream;
+        if (io.location < g_state.attribs.size() && g_state.attribs[io.location].stream < 15) {
+            uint32_t s = g_state.attribs[io.location].stream;
+            in.used |= 1u << s;
+            if (s < g_state.streams.size() && g_state.vertex_buffers[s].address && g_state.vertex_buffers[s].size > 4096)
+                any_large_stream = true;
+        }
     // Only the bytes of the vertices the draw fetches (NieR binds whole vertex pools of several MB per draw: ~80 MB
     // a frame were copied, 1% of it the same as the last copy). The copy keeps its place in the stream, so the
     // binding (offset - lo) and the vertex numbers do not change. Its effect buffer is bound from the same base with
@@ -484,7 +529,8 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
     static const bool trim = !(std::getenv("NX_VERTEX_TRIM") && std::getenv("NX_VERTEX_TRIM")[0] == '0');
     uint64_t lo = 0, hi = 0, inst_lo = 0, inst_hi = 0;
     // From the command, not `indexed`: draw_inputs_shared asks for the vertex streams of an indexed draw with false.
-    const bool ranged = trim && !g_draw_untrimmed && fetched_range(c.op == Cmd::DrawElements, c, lo, hi, inst_lo, inst_hi);
+    const bool ranged = trim && !g_draw_untrimmed && any_large_stream &&
+                        fetched_range(c.op == Cmd::DrawElements, c, lo, hi, inst_lo, inst_hi);
     for (uint32_t s = 0; s < 15; s++) {
         if (!(in.used >> s & 1)) continue;
         const Range& r = g_state.vertex_buffers[s];

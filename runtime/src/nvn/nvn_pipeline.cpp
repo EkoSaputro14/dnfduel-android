@@ -580,12 +580,26 @@ VkPipeline pipeline_for(const PipelineKey& canon, const ProgramLayout& layout, b
 
 VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout) {
     // By the key's bytes, as before, but hashed (nvn_pipeline.h) instead of a ~700-byte std::string built and
-    // compared down a tree per draw; and the last entry first: consecutive draws mostly share their state.
+    // compared down a tree per draw; and the last / small direct-mapped cache first to avoid copying PipelineKey.
     static std::unordered_map<PKey, VkPipeline, ByteKeyHash> cache;
     static const std::pair<const PKey, VkPipeline>* last = nullptr;  // entries are never erased
     if (last && std::memcmp(&key, last->first.b, sizeof key) == 0) return last->second;
+    struct PipeFast {
+        uint64_t hash = 0;
+        const std::pair<const PKey, VkPipeline>* entry = nullptr;
+    };
+    static PipeFast fast[64];
+    const uint64_t h = hash_bytes(reinterpret_cast<const unsigned char*>(&key), sizeof key);
+    PipeFast& f = fast[h & 63];
+    if (f.entry && f.hash == h && std::memcmp(&key, f.entry->first.b, sizeof key) == 0) {
+        last = f.entry;
+        return last->second;
+    }
     PKey k = bytes_of(key);
-    if (auto it = cache.find(k); it != cache.end()) return (last = &*it)->second;
+    if (auto it = cache.find(k); it != cache.end()) {
+        f = {h, &*it};
+        return (last = &*it)->second;
+    }
 
     // A new raw key. The same Vulkan pipeline may already exist under another raw key that differs only in state
     // Vulkan ignores (see canonical_key): look it up by its canonical key before compiling.
@@ -1101,11 +1115,15 @@ static bool tex_audit(const Texture& t, GpuImage& img, bool uploading) {
 
 GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture) {
     Texture* t = get<Texture>(texture);
-    GpuImage* img = t ? image_of(texture) : nullptr;
+    GpuImage* img = t ? (t->image ? t->image.get() : image_of(texture)) : nullptr;
     if (!img) return nullptr;
-    bool dirty = t->dirty.exchange(false);
-    uint64_t dirty_lo = t->dirty_lo.exchange(UINT64_MAX), dirty_hi = t->dirty_hi.exchange(0);
-    if (dirty_hi <= dirty_lo) dirty_lo = 0, dirty_hi = UINT64_MAX;  // marked without a range: all of it
+    bool dirty = t->dirty.load(std::memory_order_acquire) && t->dirty.exchange(false, std::memory_order_acq_rel);
+    uint64_t dirty_lo = 0, dirty_hi = UINT64_MAX;
+    if (dirty) {
+        dirty_lo = t->dirty_lo.exchange(UINT64_MAX, std::memory_order_acq_rel);
+        dirty_hi = t->dirty_hi.exchange(0, std::memory_order_acq_rel);
+        if (dirty_hi <= dirty_lo) dirty_lo = 0, dirty_hi = UINT64_MAX;  // marked without a range: all of it
+    }
     static const bool reupload = std::getenv("NX_TEXELS_REUPLOAD") != nullptr;  // bisecting: the old way
     bool upload = !img->rendered && (!img->uploaded || (dirty && (!img->texels || reupload)));
     if (img->hud) upload = false;  // NX_HUD_1080: larger than its guest memory; the GPU fills it
@@ -1185,22 +1203,23 @@ VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape&
 
 VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgramLayout& layout) {
     static std::map<std::pair<const ShaderInfo*, VkPipelineLayout>, VkPipeline> cache;
-    auto& p = cache[{cs, layout.layout}];
-    if (!p) {
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.module = module_of(cs);
-        ci.stage.pName = "main";
-        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
-        sg.requiredSubgroupSize = 32;
-        if (gpu_require_subgroup32()) ci.stage.pNext = &sg;
-        ci.layout = layout.layout;
-        if (p_vkCreateComputePipelines(vk_device(), pipeline_cache(), 1, &ci, nullptr, &p) != VK_SUCCESS) {
-            log("nvn/vk: compute pipeline for %s failed", cs->hash.c_str());
-            p = VK_NULL_HANDLE;
-        }
+    auto [it, inserted] = cache.emplace(std::make_pair(cs, layout.layout), VK_NULL_HANDLE);
+    if (!inserted) return it->second;
+    VkPipeline p = VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = module_of(cs);
+    ci.stage.pName = "main";
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+    sg.requiredSubgroupSize = 32;
+    if (gpu_require_subgroup32()) ci.stage.pNext = &sg;
+    ci.layout = layout.layout;
+    if (p_vkCreateComputePipelines(vk_device(), pipeline_cache(), 1, &ci, nullptr, &p) != VK_SUCCESS) {
+        log("nvn/vk: compute pipeline for %s failed", cs->hash.c_str());
+        p = VK_NULL_HANDLE;
     }
+    it->second = p;
     return p;
 }
 

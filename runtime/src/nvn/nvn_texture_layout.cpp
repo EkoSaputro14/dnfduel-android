@@ -69,21 +69,20 @@ uint32_t block_height_gobs(uint32_t rows) {
 }
 
 struct Layout {
-    uint64_t size = 0, alignment = 512;
+    uint64_t size = 0, alignment = 512, offset = 0;
 };
 
-Layout compute(CPU& c, uint64_t builder) {
-    uint32_t format = uint32_t(driver(c, "nvnTextureBuilderGetFormat", {builder}));
-    uint32_t width = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetWidth", {builder})));
-    uint32_t height = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetHeight", {builder})));
-    uint32_t depth = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetDepth", {builder})));
-    uint32_t levels = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetLevels", {builder})));
-    uint32_t samples = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetSamples", {builder})));
-    uint32_t stride = uint32_t(driver(c, "nvnTextureBuilderGetStride", {builder}));
+Layout compute_layout(uint32_t format, uint32_t width, uint32_t height, uint32_t depth, uint32_t levels,
+                      uint32_t samples, uint32_t stride, uint32_t target, uint32_t bh_override = 0,
+                      uint32_t query_level = 0, uint32_t query_layer = 0) {
+    width = std::max<uint32_t>(1, width);
+    height = std::max<uint32_t>(1, height);
+    depth = std::max<uint32_t>(1, depth);
+    levels = std::max<uint32_t>(1, levels);
+    samples = std::max<uint32_t>(1, samples);
     // A cube map's six faces are layers its builder's depth does not count (nvnTextureBuilderSetSize2D); the SDK
     // driver sizes six. With one, NieR's environment cube maps were refused at upload (storage for one face, the
     // layout needing six) and stayed empty: the flight units and the enemies, lit by them, came out black.
-    uint32_t target = uint32_t(driver(c, "nvnTextureBuilderGetTarget", {builder}));
     if (target == 8 && depth < 6) depth = 6;  // NVN_TEXTURE_TARGET_CUBEMAP
     FormatInfo f = format_info(format);
     Layout l;
@@ -93,13 +92,16 @@ Layout compute(CPU& c, uint64_t builder) {
         return l;
     }
     if (stride) {  // linear (pitch) texture
-        l.size = uint64_t(stride) * div_up(height, f.block_h) * depth;
+        uint64_t layer = uint64_t(stride) * div_up(height, f.block_h);
+        l.size = layer * depth;
         l.alignment = 0x100;
+        l.offset = uint64_t(query_layer) * layer;
         return l;
     }
-    uint64_t layer = 0;
-    uint32_t bh0 = block_height_gobs(div_up(height, f.block_h));
+    uint32_t bh0 = bh_override ? bh_override : block_height_gobs(div_up(height, f.block_h));
+    uint64_t layer = 0, mip_off = 0;
     for (uint32_t level = 0; level < levels; level++) {
+        if (level == query_level) mip_off = layer;
         uint32_t w = std::max(1u, width >> level), h = std::max(1u, height >> level);
         uint32_t cols = div_up(w, f.block_w), rows = div_up(h, f.block_h);
         uint32_t bh = std::min(bh0, block_height_gobs(rows));
@@ -109,14 +111,39 @@ Layout compute(CPU& c, uint64_t builder) {
     }
     uint64_t block = 512ull * bh0;  // one block: 64 bytes x 8 rows x block height
     layer = (layer + block - 1) / block * block;
+    if (query_level >= levels) mip_off = layer;
     l.size = layer * depth * samples;
     l.alignment = block;
+    l.offset = uint64_t(query_layer) * layer + mip_off;
     return l;
+}
+
+Layout compute(CPU& c, uint64_t builder) {
+    uint32_t format = uint32_t(driver(c, "nvnTextureBuilderGetFormat", {builder}));
+    uint32_t width = uint32_t(driver(c, "nvnTextureBuilderGetWidth", {builder}));
+    uint32_t height = uint32_t(driver(c, "nvnTextureBuilderGetHeight", {builder}));
+    uint32_t depth = uint32_t(driver(c, "nvnTextureBuilderGetDepth", {builder}));
+    uint32_t levels = uint32_t(driver(c, "nvnTextureBuilderGetLevels", {builder}));
+    uint32_t samples = uint32_t(driver(c, "nvnTextureBuilderGetSamples", {builder}));
+    uint32_t stride = uint32_t(driver(c, "nvnTextureBuilderGetStride", {builder}));
+    uint32_t target = uint32_t(driver(c, "nvnTextureBuilderGetTarget", {builder}));
+    return compute_layout(format, width, height, depth, levels, samples, stride, target);
 }
 
 void GetStorageSize(CPU& c) { c.x[0] = compute(c, c.x[0]).size; }            // size_t (const NVNtextureBuilder*)
 void GetStorageAlignment(CPU& c) { c.x[0] = compute(c, c.x[0]).alignment; }  // size_t (const NVNtextureBuilder*)
 void GetStorageClass(CPU& c) { c.x[0] = 0; }  // NVNstorageClass: only matters for compression / sparse tiles
+
+void TextureGetViewOffset(CPU& c) {  // ptrdiff_t (const NVNtexture*, const NVNtextureView*)
+    Texture* t = get<Texture>(c.x[0]);
+    if (!t) {
+        c.x[0] = 0;
+        return;
+    }
+    ViewInfo v = read_view(c, c.x[1]);
+    c.x[0] = compute_layout(t->format, t->width, t->height, t->depth, t->levels, t->samples, t->stride, t->target,
+                            t->block_height_gobs, v.base_level, v.min_layer).offset;
+}
 
 }  // namespace
 
@@ -131,5 +158,6 @@ NX_HLE("nvnTextureBuilderGetStorageSize", GetStorageSize);
 NX_HLE("nvnTextureBuilderGetStorageAlignment", GetStorageAlignment);
 NX_HLE("nvnTextureBuilderGetStorageClass", GetStorageClass);
 NX_HLE("nvnTextureBuilderGetRawStorageClass", GetStorageClass);
+NX_HLE("nvnTextureGetViewOffset", TextureGetViewOffset);
 
 }  // namespace nx::nvn

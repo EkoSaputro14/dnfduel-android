@@ -229,7 +229,8 @@ void replay_buffer_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
     }
     img->texels = true;
     sampled_layout(cb, *img);
-    if (++copies == 1 || copies % 1000 == 0)
+    ++copies;
+    if (copies == 1 || copies % 1000 == 0)
         log("nvn: %llu buffer-to-texture copies (%llu not replayed); this one %ux%u f%#x level %u, %dx%dx%d at %d,%d,%d",
             (unsigned long long)copies, (unsigned long long)failed, t->width, t->height, t->format,
             info.dst_view.base_level, info.dst[3], info.dst[4], info.dst[5], info.dst[0], info.dst[1], info.dst[2]);

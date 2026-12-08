@@ -27,6 +27,7 @@ namespace replay {
 State g_state;
 Stats g_stats;
 bool g_hud_target = false;
+thread_local int32_t g_slice_z_override = -1;
 
 const uint8_t* guest_bytes(uint64_t gpu) {
     uint64_t off = 0;
@@ -46,6 +47,9 @@ bool g_render_pass = false;
 bool g_vertex_pending = false;  // a narrow pass-end barrier since the last one that covers vertex stages (G4)
 uint64_t g_pass_serial = 0, g_vertex_visible_at = 0;  // pass ends so far; the serial a full barrier covered
 uint64_t g_vertex_barriers = 0;
+VkFormat g_pass_color_formats[8]{};
+uint32_t g_pass_ufloat_colors = 0;
+VkFormat g_pass_depth_format = VK_FORMAT_UNDEFINED;
 
 // Off by default (NX_PASS_BARRIER_NARROW=1 turns it on): the first S23 run with it showed a black band over the course
 // background in 2 of 28 frames (phone_n6def, 15000 and 16200), a timing-dependent hazard of the DEBUG-2 #71 class.
@@ -197,16 +201,22 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t) {
     VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     VkExtent2D extent{UINT32_MAX, UINT32_MAX};
     VkFormat formats[8]{};  // the views' (render pass objects)
+    g_pass_ufloat_colors = 0;
     for (uint32_t k = 0; k < t.color_count; k++) {
         colors[k].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         GpuImage* img = t.colors[k] ? image_of(t.colors[k]) : nullptr;
         g_pass_images[k] = img;
-        if (!img) continue;
+        if (!img) {
+            g_pass_color_formats[k] = unused_slot_format();
+            continue;
+        }
         if (img->layout == VK_IMAGE_LAYOUT_UNDEFINED && !load_undefined) fresh |= 1u << k;
         transition(cb, *img, VK_IMAGE_LAYOUT_GENERAL);  // rendered images stay GENERAL (sampled while rendered)
         img->rendered = true;
         uint32_t level = std::min<uint32_t>(t.views.level[k], img->levels - 1);
         formats[k] = view_format(*img, t.views.format[k]);
+        g_pass_color_formats[k] = formats[k];
+        if (img->nvn_format == 0x3f || t.views.format[k] == 0x3f) g_pass_ufloat_colors |= 1u << k;
         colors[k].imageView = attachment_view(*img, level, t.views.layer[k], formats[k]);
         // NX_TRACE_CUBES=<first frame>: writes into cube images from that frame on. With 400 from the start, the log
         // ran out at the first 3D scene (frame ~171) and never reached a course load.
@@ -226,6 +236,7 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t) {
     }
     GpuImage* dimg = t.depth ? image_of(t.depth) : nullptr;
     g_pass_images[8] = dimg;
+    g_pass_depth_format = dimg && dimg->aspect != VK_IMAGE_ASPECT_COLOR_BIT ? dimg->format : VK_FORMAT_UNDEFINED;
     if (dimg && dimg->aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
         if (dimg->layout == VK_IMAGE_LAYOUT_UNDEFINED && !load_undefined) fresh |= 1u << 8;
         transition(cb, *dimg, VK_IMAGE_LAYOUT_GENERAL);
@@ -592,6 +603,44 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         g_stats.no_vertex++;
         return false;
     }
+    // Instanced draw into a 3D volume target (e.g. UE4 FWriteToSliceVS + dropped GS rendering 32 slices
+    // of the 32x32x32 color-grading LUT): replay one slice per render pass with vp_c3[0].x = base_z + s.
+    if (!g_indirect_gpu && g_slice_z_override < 0 && t.color_count == 1 && !t.depth && c.i[3] > 1) {
+        if (GpuImage* c0 = t.colors[0] ? image_of(t.colors[0]) : nullptr;
+            c0 && c0->view_type == VK_IMAGE_VIEW_TYPE_3D && c0->depth > 1) {
+            uint32_t level = std::min<uint32_t>(t.views.level[0], c0->levels - 1);
+            uint32_t max_slices = std::max(1u, c0->depth >> level);
+            uint32_t base_z = t.views.layer[0];
+            if (base_z == 0 && g_state.uniforms[0][0].address && g_state.uniforms[0][0].size >= 4) {
+                if (const uint8_t* u0 = guest_bytes(g_state.uniforms[0][0].address)) {
+                    uint32_t ubo_z = 0;
+                    std::memcpy(&ubo_z, u0, 4);
+                    if (ubo_z < max_slices) base_z = ubo_z;
+                }
+            }
+            if (base_z < max_slices) {
+                uint32_t n = std::min<uint32_t>(uint32_t(c.i[3]), max_slices - base_z);
+                static bool logged_3d = false;
+                if (!logged_3d) {
+                    logged_3d = true;
+                    log("nvn: 3D volume draw into %llx (%ux%ux%u): replaying %u slices (base %u, vs %s fs %s)",
+                        (unsigned long long)t.colors[0], c0->width, c0->height, c0->depth, n, base_z,
+                        vs->hash.c_str(), fs ? fs->hash.c_str() : "-");
+                }
+                bool any = false;
+                for (uint32_t s = 0; s < n; s++) {
+                    Targets ts = t;
+                    ts.views.layer[0] = uint16_t(base_z + s);
+                    Cmd cs = c;
+                    cs.i[3] = 1;
+                    g_slice_z_override = int32_t(base_z + s);
+                    any |= draw(cb, ts, mode, indexed, cs);
+                }
+                g_slice_z_override = -1;
+                return any;
+            }
+        }
+    }
     // NX_DEBUG_FX=<fs hash>: for draws with that fragment shader, now and then, the 160-byte instance record NieR's
     // effect vertex shaders read (index: vertex uniform buffer 4's first word; colour at +48) from each vertex storage
     // binding, and whether a dispatch of this submit wrote it.
@@ -786,13 +835,9 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     frame_draws(vs, indexed ? uint64_t(c.i[0]) : uint64_t(c.i[1]));
     key.color_count = t.color_count, key.depth_clamp = g_state.depth_clamp;
     key.alpha_to_coverage = g_state.alpha_to_coverage;
-    for (uint32_t k = 0; k < t.color_count; k++) {
-        GpuImage* img = t.colors[k] ? image_of(t.colors[k]) : nullptr;
-        key.color_formats[k] = img ? view_format(*img, t.views.format[k]) : unused_slot_format();
-        if (img && (img->nvn_format == 0x3f || t.views.format[k] == 0x3f)) key.ufloat_colors |= 1u << k;  // G4
-    }
-    GpuImage* dimg = tt.depth ? image_of(tt.depth) : nullptr;
-    key.depth_format = dimg && dimg->aspect != VK_IMAGE_ASPECT_COLOR_BIT ? dimg->format : VK_FORMAT_UNDEFINED;
+    std::copy_n(g_pass_color_formats, t.color_count, key.color_formats);
+    key.ufloat_colors = g_pass_ufloat_colors;
+    key.depth_format = g_pass_depth_format;
     // NX_ULTRAWIDE. The world is widened by the camera aspect patch (nvn_ultrawide.cpp), so only the 16:9 UI is
     // squeezed by 1/k (centred safe area). The UI is drawn into small BGRA8 layer targets (430x180 for the HUD, never
     // widened) and composited into the scene target by a quad: the vertex shaders seen drawing into such layer targets
@@ -839,26 +884,6 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 wi ? wi->width : 0, wi ? wi->height : 0, tx ? tx->flags : 0, wi ? wi->nvn_format : 0, g_uw_wide ? 1 : 0, key.uw_x > 0 ? 1 : 0,
                 g_state.depth.depth_test, g_state.depth.depth_write, g_state.color.blend_enable[0],
                 g_state.viewport[0], g_state.viewport[1], g_state.viewport[2], g_state.viewport[3]);
-        }
-    }
-    if (const char* t2d = std::getenv("NX_TRACE_2D")) {
-        static const uint64_t target_frame = std::strtoull(t2d, nullptr, 10);
-        if (g_frame.load() == target_frame) {
-            GpuImage* wi = t.color_count && t.colors[0] ? image_of(t.colors[0]) : nullptr;
-            std::string smp;
-            for (const ResolvedTexture& r : g_textures.resolved) {
-                GpuImage* si = r.texture ? image_of(r.texture) : nullptr;
-                char bb[48];
-                std::snprintf(bb, sizeof bb, " %ux%u(fmt%x)", si ? si->width : 0, si ? si->height : 0, si ? si->nvn_format : 0);
-                smp += bb;
-            }
-            const BlendTarget& b0 = key.blend[0];
-            log("trace2d f%llu d%llu tgt %ux%u(%x) vs %s fs %s cnt %d dt %d bl %d(%d/%d) smp:%s",
-                (unsigned long long)target_frame, (unsigned long long)g_stats.total,
-                wi ? wi->width : 0, wi ? wi->height : 0, wi ? wi->nvn_format : 0,
-                vs->hash.substr(0, 12).c_str(), fs ? fs->hash.substr(0, 12).c_str() : "-",
-                indexed ? c.i[0] : c.i[1], g_state.depth.depth_test,
-                key.color.blend_enable[0], b0.src_rgb, b0.dst_rgb, smp.c_str());
         }
     }
     VkPipeline pipeline = graphics_pipeline(key, layout);
@@ -965,11 +990,13 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         if (q) zero_draws_end(cb);
     }
     g_stats.done++;
-    if (g_pass_draws++ == 0 && (exp_render_pass() & 4)) pass_end_only(cb, 9);  // NX_EXP_RP split: one more store and load
+    if (g_pass_draws++ == 0) {
+        for (uint32_t k = 0; k < t.color_count && k < 8; k++) note_linear_target(t.colors[k]);
+        if (exp_render_pass() & 4) pass_end_only(cb, 9);  // NX_EXP_RP split: one more store and load
+    }
     if (gpu_profile_on())
         gpu_profile_count(0, uint64_t(uint32_t(indexed ? c.i[0] : c.i[1])) * uint64_t(std::max(1, c.i[3])));
     g_pass_written |= ((1u << t.color_count) - 1) | (g_state.depth.depth_write || g_state.depth.stencil_test ? 1u << 8 : 0);
-    for (uint32_t k = 0; k < t.color_count && k < 8; k++) note_linear_target(t.colors[k]);
     // NX_SNAP_FS=<hash>,<hash>[@<first draw>]: also snapshot after draws with those fragment shaders (8 at most, or
     // NX_SNAP_FS_MAX).
     static const std::string snap_fs = std::getenv("NX_SNAP_FS") ? std::getenv("NX_SNAP_FS") : "";

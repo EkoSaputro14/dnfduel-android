@@ -160,6 +160,7 @@ uint64_t g_spill_size = 0, g_spill_used = 0, g_spill_total = 0;
 // Images of destroyed textures, with the serial of the last submit that may still use them.
 std::mutex g_grave_lock;
 std::vector<std::pair<uint64_t, std::shared_ptr<GpuImage>>> g_grave;
+std::vector<std::pair<uint64_t, VkBufferView>> g_grave_bviews;
 struct StagingEntry {
     uint64_t serial = 0;
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -981,6 +982,7 @@ void reclaim_staging(uint64_t completed, uint32_t current_part_limit) {
 
 void free_retired_images(uint64_t completed) {
     std::vector<std::shared_ptr<GpuImage>> dead;
+    std::vector<VkBufferView> dead_bviews;
     {
         std::lock_guard lk(g_grave_lock);
         g_reuse_clock++;  // once per submit and present
@@ -996,8 +998,13 @@ void free_retired_images(uint64_t completed) {
                                           [&](const auto& e) { return e.first > completed; });
         for (auto it = done; it != g_grave.end(); ++it) dead.push_back(std::move(it->second));
         g_grave.erase(done, g_grave.end());
+        auto bdone = std::stable_partition(g_grave_bviews.begin(), g_grave_bviews.end(),
+                                           [&](const auto& e) { return e.first > completed; });
+        for (auto it = bdone; it != g_grave_bviews.end(); ++it) dead_bviews.push_back(it->second);
+        g_grave_bviews.erase(bdone, g_grave_bviews.end());
     }
     reclaim_staging(completed, 0);
+    for (VkBufferView bv : dead_bviews) p_vkDestroyBufferView(vk_device(), bv, nullptr);
     for (auto& img : dead) {
         if (!img || !img->image) continue;
         if (img.use_count() > 1) continue;  // another live texture shares it (image_of): freed with the last one
@@ -1029,6 +1036,12 @@ void grave_image(std::shared_ptr<GpuImage> image) {
     if (!image) return;
     std::lock_guard lk(g_grave_lock);
     g_grave.push_back({g_submitted + 1, std::move(image)});
+}
+
+void grave_buffer_view(VkBufferView view) {
+    if (!view) return;
+    std::lock_guard lk(g_grave_lock);
+    g_grave_bviews.push_back({g_submitted + 1, view});
 }
 
 // A host-visible buffer of its own for one big texture upload: the ring is 256 MB, and a scene load with ASTC decoded

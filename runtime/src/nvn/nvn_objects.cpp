@@ -603,6 +603,11 @@ NX_TEXTURE_GETTER(TextureGetFlags, flags)
 NX_TEXTURE_GETTER(TextureGetStride, stride)
 NX_TEXTURE_GETTER(TextureGetMemoryPool, pool)
 NX_TEXTURE_GETTER(TextureGetMemoryOffset, offset)
+
+void TextureGetTextureAddress(CPU& c) {  // NVNtextureAddress (const NVNtexture*)
+    auto* t = get<Texture>(c.x[0]);
+    c.x[0] = !t ? 0 : (t->gpu ? t->gpu : (t->memory ? t->memory : c.x[0]));
+}
 NX_TEXTURE_GETTER(TextureGetStorageSize, storage_size)
 NX_TEXTURE_GETTER(TextureGetDepthStencilMode, depth_stencil_mode)
 #undef NX_TEXTURE_GETTER
@@ -720,6 +725,7 @@ NX_HLE("nvnTextureGetStride", TextureGetStride);
 NX_HLE("nvnTextureGetMemoryPool", TextureGetMemoryPool);
 NX_HLE("nvnTextureGetMemoryOffset", TextureGetMemoryOffset);
 NX_HLE("nvnTextureGetStorageSize", TextureGetStorageSize);
+NX_HLE("nvnTextureGetTextureAddress", TextureGetTextureAddress);
 NX_HLE("nvnTextureGetDepthStencilMode", TextureGetDepthStencilMode);
 NX_HLE("nvnSamplerPoolInitialize", DescriptorPoolInitialize);
 NX_HLE("nvnTexturePoolInitialize", DescriptorPoolInitialize);

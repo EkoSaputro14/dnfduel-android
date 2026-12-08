@@ -11,6 +11,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 
 #include "nvn_pipeline.h"
@@ -605,9 +606,153 @@ uint32_t unwritten_inputs(const ShaderInfo* vs, const ShaderInfo* fs) {
     return mask;
 }
 
+bool fix_oob_composite_extract(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    if (in.size() < 5) return false;
+    struct Patch {
+        uint32_t res_type;
+        uint32_t res_id;
+        uint32_t raw;
+    };
+    std::map<uint32_t, uint32_t> vec_size;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> const_ids;
+    std::map<uint32_t, uint32_t> val_vec_size;
+    std::map<uint32_t, bool> is_query_size;
+    std::map<size_t, Patch> patches;
+    size_t insert_at = in.size();
+
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        uint32_t op = in[i] & 0xffffu;
+        if (len == 0 || i + len > in.size()) break;
+        if (op == 23 && len == 4) {  // OpTypeVector
+            vec_size[in[i + 1]] = in[i + 3];
+        } else if (op == 43 && len == 4) {  // OpConstant
+            const_ids[{in[i + 1], in[i + 3]}] = in[i + 2];
+        } else if (op == 54 && insert_at == in.size()) {  // OpFunction
+            insert_at = i;
+        } else if (len >= 3 && vec_size.count(in[i + 1]) && op >= 41 && op != 54 && op != 59 && op != 62 &&
+                   op != 71 && op != 72 && op != 73) {
+            val_vec_size[in[i + 2]] = vec_size[in[i + 1]];
+            if (op == 103 || op == 104) is_query_size[in[i + 2]] = true;
+        }
+        if (op == 81 && len >= 5) {  // OpCompositeExtract
+            auto it = val_vec_size.find(in[i + 3]);
+            if (it != val_vec_size.end() && in[i + 4] >= it->second) {
+                patches[i] = {in[i + 1], in[i + 2], is_query_size[in[i + 3]] ? 1u : 0u};
+            }
+        }
+        i += len;
+    }
+
+    if (patches.empty() || insert_at == in.size()) return false;
+
+    uint32_t bound = in[3];
+    std::vector<uint32_t> new_consts;
+    for (const auto& [at, p] : patches) {
+        auto key = std::make_pair(p.res_type, p.raw);
+        if (!const_ids.count(key)) {
+            uint32_t id = bound++;
+            const_ids[key] = id;
+            new_consts.push_back((4u << 16) | 43u);  // OpConstant
+            new_consts.push_back(p.res_type);
+            new_consts.push_back(id);
+            new_consts.push_back(p.raw);
+        }
+    }
+
+    out.clear();
+    out.reserve(in.size() + new_consts.size());
+    out.insert(out.end(), in.begin(), in.begin() + 5);
+    out[3] = bound;
+
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        if (len == 0 || i + len > in.size()) break;
+        if (i == insert_at) {
+            out.insert(out.end(), new_consts.begin(), new_consts.end());
+        }
+        auto it = patches.find(i);
+        if (it != patches.end()) {
+            const Patch& p = it->second;
+            out.push_back((4u << 16) | 83u);  // OpCopyObject
+            out.push_back(p.res_type);
+            out.push_back(p.res_id);
+            out.push_back(const_ids[{p.res_type, p.raw}]);
+        } else {
+            out.insert(out.end(), in.begin() + i, in.begin() + i + len);
+        }
+        i += len;
+    }
+    return true;
+}
+
+// Vulkan requires VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER variables to have type OpTypeImage(Dim=Buffer),
+// never OpTypeSampledImage(OpTypeImage(Dim=Buffer)). Unwrap the wrapper and replace OpImage on those loads
+// with OpCopyObject (same 4-word length).
+bool unwrap_sampled_texel_buffers(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    if (in.size() < 5) return false;
+    std::set<uint32_t> buf_img_types;
+    std::map<uint32_t, uint32_t> sampled_to_img;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16, op = in[i] & 0xffffu;
+        if (!len || i + len > in.size()) break;
+        if (op == 25 && len >= 9 && in[i + 3] == 5) {  // OpTypeImage Dim == Buffer (5)
+            buf_img_types.insert(in[i + 1]);
+        } else if (op == 27 && len == 3 && buf_img_types.count(in[i + 2])) {  // OpTypeSampledImage
+            sampled_to_img[in[i + 1]] = in[i + 2];
+        }
+        i += len;
+    }
+    if (sampled_to_img.empty()) return false;
+
+    out.clear();
+    out.reserve(in.size());
+    out.insert(out.end(), in.begin(), in.begin() + 5);
+    std::set<uint32_t> retyped_loads;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16, op = in[i] & 0xffffu;
+        if (!len || i + len > in.size()) break;
+        if (op == 27 && len == 3 && sampled_to_img.count(in[i + 1])) {
+            // Omit OpTypeSampledImage(Buffer)
+        } else if ((op == 5 || op == 71) && len >= 3 && sampled_to_img.count(in[i + 1])) {
+            // Omit OpName / OpDecorate targeting removed OpTypeSampledImage
+        } else if (op == 32 && len == 4 && sampled_to_img.count(in[i + 3])) {
+            // OpTypePointer -> point directly to OpTypeImage(Buffer)
+            out.push_back(in[i]);
+            out.push_back(in[i + 1]);
+            out.push_back(in[i + 2]);
+            out.push_back(sampled_to_img[in[i + 3]]);
+        } else if (op == 61 && len >= 4 && sampled_to_img.count(in[i + 1])) {
+            // OpLoad -> result type becomes OpTypeImage(Buffer)
+            retyped_loads.insert(in[i + 2]);
+            out.push_back(in[i]);
+            out.push_back(sampled_to_img[in[i + 1]]);
+            out.insert(out.end(), in.begin() + i + 2, in.begin() + i + len);
+        } else if (op == 100 && len == 4 && retyped_loads.count(in[i + 3])) {
+            // OpImage -> OpCopyObject (opcode 83)
+            out.push_back((4u << 16) | 83u);
+            out.push_back(in[i + 1]);
+            out.push_back(in[i + 2]);
+            out.push_back(in[i + 3]);
+        } else {
+            out.insert(out.end(), in.begin() + i, in.begin() + i + len);
+        }
+        i += len;
+    }
+    return true;
+}
+
 std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, uint32_t unwritten, bool* int_inputs) {
     std::vector<uint32_t> code = s->spirv, next;  // each pass reads `code` and leaves its result in `next`
     if (strip_interlock(code, next)) code.swap(next);
+    if (fix_oob_composite_extract(code, next)) {
+        code.swap(next);
+        log("nvn/vk: shader %s: patched out-of-bounds OpCompositeExtract", s->hash.c_str());
+    }
+    if (unwrap_sampled_texel_buffers(code, next)) {
+        code.swap(next);
+        log("nvn/vk: shader %s: unwrapped OpTypeSampledImage(Buffer)", s->hash.c_str());
+    }
     bool is_int = kinds && patch_int_inputs(code, kinds, next);
     if (is_int) code.swap(next);
     if (int_inputs) *int_inputs = is_int;

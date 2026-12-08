@@ -4,6 +4,13 @@
 #include <cstring>
 #include <unordered_map>
 
+#if defined(__aarch64__)
+#include <sys/auxv.h>
+#ifndef HWCAP_CRC32
+#define HWCAP_CRC32 (1 << 7)
+#endif
+#endif
+
 #include "nvn_pipeline.h"
 
 namespace nx::nvn {
@@ -81,8 +88,34 @@ VkSampler sampler_for(const SamplerInfo& s, bool shadow, bool biased) {
 
 // ---- pitch-linear texture contents (moved from nvn_pipeline.cpp) ------------------------------------------------
 
+#if defined(__aarch64__)
+__attribute__((target("crc"))) static uint64_t hash_memory_crc32(const uint8_t* p, uint64_t size) {
+    uint32_t c0 = 0x9E3779B9u, c1 = 1u, c2 = 2u, c3 = 3u;
+    const uint64_t n = size / 32;
+    const uint64_t* w = reinterpret_cast<const uint64_t*>(p);
+    for (uint64_t k = 0; k < n; k++) {
+        c0 = __builtin_arm_crc32cd(c0, w[4 * k + 0]);
+        c1 = __builtin_arm_crc32d(c1, w[4 * k + 1]);
+        c2 = __builtin_arm_crc32cd(c2, w[4 * k + 2]);
+        c3 = __builtin_arm_crc32d(c3, w[4 * k + 3]);
+    }
+    uint64_t a = (uint64_t(c0) << 32) | uint64_t(c1);
+    uint64_t b = (uint64_t(c2) << 32) | uint64_t(c3);
+    for (uint64_t k = n * 4; k < size / 8; k++) {
+        c0 = __builtin_arm_crc32cd(c0, w[k]);
+        c1 = __builtin_arm_crc32d(c1, w[k]);
+    }
+    a ^= (uint64_t(c0) << 32) | uint64_t(c1);
+    return (a * 0x9E3779B97F4A7C15ull) ^ (b * 0xBF58476D1CE4E5B9ull) ^ (a >> 29) ^ (b >> 31);
+}
+#endif
+
 // Four independent lanes: one multiply chain ran at ~1 byte per cycle (Wonder's 16 MB glyph cache: ~5 ms).
 uint64_t hash_memory(const uint8_t* p, uint64_t size) {
+#if defined(__aarch64__)
+    static const bool has_crc = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+    if (has_crc) return hash_memory_crc32(p, size);
+#endif
     uint64_t h[4] = {0x9E3779B97F4A7C15ull, 1, 2, 3}, n = size / 32;
     const uint64_t* w = reinterpret_cast<const uint64_t*>(p);
     for (uint64_t k = 0; k < n; k++)

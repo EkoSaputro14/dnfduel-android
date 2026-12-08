@@ -128,7 +128,7 @@ void hle_open_async_read(CPU& c) {
 
     const uint64_t h_uexp = c.x[0];
     if (h_uexp) {
-        const uint64_t dtor = ld<uint64_t>(vt + 0x10);  // deleting destructor (~FPakAsyncReadFileHandle + free)
+        const uint64_t dtor = ld<uint64_t>(vt + 0x08);  // deleting destructor (~FPakAsyncReadFileHandle + free)
         if (dtor) {
             c.x[0] = h;
             call(c, dtor);
@@ -171,7 +171,8 @@ void hle_bulk_req(CPU& c) {
         const uint32_t flags = ld<uint32_t>(bulk + 0x20);
         g_bulk_ctx = {true, false, flags, int64_t(base_off) + off, sz, 0, 0};
         static std::atomic<int> bulk_logged{0};
-        if (bulk_logged.fetch_add(1) < 20) {
+        const int limit = 20;
+        if (bulk_logged.load() < limit && bulk_logged.fetch_add(1) < limit) {
             log("dnfduel: bulk_req bulk=%llx key=%llx base=%llu flags=%x off=%lld sz=%lld lr=%s",
                 (unsigned long long)bulk, (unsigned long long)ld<uint64_t>(bulk),
                 (unsigned long long)base_off, flags, (long long)off, (long long)sz,
@@ -859,7 +860,7 @@ void game::after_init() {
         // PlaybackEndReached on TickFetch (main+1700f08) so UE4 transitions past pre-rendered intro movies.
         static uint64_t real_media_open = 0, real_media_tick = 0;
         static uint64_t g_stub_player = 0;
-        static int g_stub_ticks = 0;
+        static int g_play_ticks = 0;
         static auto emit_media_event = +[](CPU& c, uint64_t sink, uint32_t ev) {
             if (!sink) return;
             uint64_t vt = ld<uint64_t>(sink);
@@ -880,7 +881,7 @@ void game::after_init() {
                 url.c_str(), (unsigned long long)ok, state, (unsigned long long)sink, describe(caller).c_str());
             if (!ok && self && sink) {
                 g_stub_player = self;
-                g_stub_ticks = 0;
+                g_play_ticks = 0;
                 st<uint32_t>(self + 0x20, 5);  // Ready/Stopped
                 emit_media_event(c, sink, 9);   // TracksChanged
                 emit_media_event(c, sink, 3);   // MediaOpened
@@ -892,12 +893,17 @@ void game::after_init() {
             if (self && self == g_stub_player) {
                 uint32_t state = ld<uint32_t>(self + 0x20);
                 uint64_t sink = ld<uint64_t>(self + 0x38);
-                if (++g_stub_ticks >= 3 || state == 3) {
-                    log("dnfduel: MediaPlayer::TickFetch (%d) state=%u -> emitting EndReached", g_stub_ticks, state);
-                    st<uint32_t>(self + 0x20, 5);
-                    emit_media_event(c, sink, 5);  // PlaybackEndReached
-                    emit_media_event(c, sink, 7);  // PlaybackSuspended
-                    g_stub_player = 0;
+                if (state == 3) {
+                    ++g_play_ticks;
+                    if (g_play_ticks == 1) {
+                        emit_media_event(c, sink, 6);  // PlaybackResumed
+                    }
+                    if (g_play_ticks >= 35) {
+                        log("dnfduel: MediaPlayer::TickFetch (%d) state=%u -> emitting EndReached", g_play_ticks, state);
+                        st<uint32_t>(self + 0x20, 5);
+                        emit_media_event(c, sink, 5);  // PlaybackEndReached
+                        g_stub_player = 0;
+                    }
                 }
                 return;
             }
