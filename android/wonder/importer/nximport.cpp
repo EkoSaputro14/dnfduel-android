@@ -1176,6 +1176,36 @@ void scan_inputs(Run& run, const std::vector<InputFile>& inputs, Keys& keys, uin
     }
 }
 
+std::vector<uint8_t> read_verified_exefs(Nca& target) {
+    if (!target.key_ok) fail("%s (%s): %s", target.name.c_str(), target.src.c_str(), target.key_problem.c_str());
+    int exe_sec = -1;
+    for (int i = 0; i < 4; i++)
+        if (target.sec[i].present && target.sec[i].partition() == 1) {
+            exe_sec = i;
+            break;
+        }
+    if (exe_sec < 0) fail("%s has no ExeFS", target.name.c_str());
+    Storage* exe = plain_section(target, exe_sec);
+    const uint8_t* efs = target.sec[exe_sec].fs;
+    uint32_t pfs_bs = rd32(efs + 0x28);
+    uint64_t ht_off = rd64(efs + 0x30), ht_size = rd64(efs + 0x38), pfs_off = rd64(efs + 0x40), pfs_size = rd64(efs + 0x48);
+    if (!pfs_bs || ht_size > (64u << 20) || pfs_size > (1ull << 31)) fail("%s: implausible ExeFS layout", target.name.c_str());
+    std::vector<uint8_t> ht(ht_size), pfs(pfs_size);
+    exe->read(ht_off, ht.data(), ht.size());
+    uint8_t d[32];
+    sha256(ht.data(), ht.size(), d);
+    if (std::memcmp(d, efs + 0x8, 32) != 0) fail("%s: ExeFS hash table check failed (wrong key?)", target.name.c_str());
+    exe->read(pfs_off, pfs.data(), pfs.size());
+    for (uint64_t b = 0; b * pfs_bs < pfs_size; b++) {
+        size_t m = size_t(std::min<uint64_t>(pfs_bs, pfs_size - b * pfs_bs));
+        sha256(pfs.data() + b * pfs_bs, m, d);
+        if ((b + 1) * 32 > ht.size() || std::memcmp(d, ht.data() + b * 32, 32) != 0)
+            fail("%s: ExeFS block %llu fails its check", target.name.c_str(), (unsigned long long)b);
+    }
+    if (std::memcmp(pfs.data(), "PFS0", 4) != 0) fail("%s: ExeFS is not a PFS0", target.name.c_str());
+    return pfs;
+}
+
 int import_main(Run& run, const std::vector<InputFile>& inputs, std::string& error) {
     const Options& opt = run.opt;
     if (!crypto_self_test()) fail("internal error: crypto self-test failed");
@@ -1283,30 +1313,7 @@ int import_main(Run& run, const std::vector<InputFile>& inputs, std::string& err
 
     // ---- ExeFS: from the update if there is one ----
     Nca* exe_nca = patch ? patch : base;
-    int exe_sec = -1;
-    for (int i = 0; i < 4; i++)
-        if (exe_nca->sec[i].present && exe_nca->sec[i].partition() == 1) {
-            exe_sec = i;
-            break;
-        }
-    if (exe_sec < 0) fail("%s has no ExeFS", exe_nca->name.c_str());
-    Storage* exe = plain_section(*exe_nca, exe_sec);
-    const uint8_t* efs = exe_nca->sec[exe_sec].fs;
-    uint32_t pfs_bs = rd32(efs + 0x28);
-    uint64_t ht_off = rd64(efs + 0x30), ht_size = rd64(efs + 0x38), pfs_off = rd64(efs + 0x40), pfs_size = rd64(efs + 0x48);
-    if (!pfs_bs || ht_size > (64u << 20) || pfs_size > (1ull << 31)) fail("%s: implausible ExeFS layout", exe_nca->name.c_str());
-    std::vector<uint8_t> ht(ht_size), pfs(pfs_size);
-    exe->read(ht_off, ht.data(), ht.size());
-    uint8_t d[32];
-    sha256(ht.data(), ht.size(), d);
-    if (std::memcmp(d, efs + 0x8, 32) != 0) fail("%s: ExeFS hash table check failed (wrong key?)", exe_nca->name.c_str());
-    exe->read(pfs_off, pfs.data(), pfs.size());
-    for (uint64_t b = 0; b * pfs_bs < pfs_size; b++) {
-        size_t m = size_t(std::min<uint64_t>(pfs_bs, pfs_size - b * pfs_bs));
-        sha256(pfs.data() + b * pfs_bs, m, d);
-        if ((b + 1) * 32 > ht.size() || std::memcmp(d, ht.data() + b * 32, 32) != 0) fail("%s: ExeFS block %llu fails its check", exe_nca->name.c_str(), (unsigned long long)b);
-    }
-    if (std::memcmp(pfs.data(), "PFS0", 4) != 0) fail("%s: ExeFS is not a PFS0", exe_nca->name.c_str());
+    std::vector<uint8_t> pfs = read_verified_exefs(*exe_nca);
     {
         uint32_t count = rd32(pfs.data() + 4), strsz = rd32(pfs.data() + 8);
         uint64_t data0 = 16 + uint64_t(count) * 0x18 + strsz;
@@ -1542,6 +1549,80 @@ int import_dlc_main(Run& run, const std::vector<InputFile>& inputs, std::vector<
     return 0;
 }
 
+int extract_exefs_main(Run& run, const std::vector<InputFile>& inputs, std::string&) {
+    const Options& opt = run.opt;
+    if (!crypto_self_test()) fail("internal error: crypto self-test failed");
+    if (opt.out_dir.empty()) fail("no output folder");
+
+    Keys keys;
+    uint8_t hk[32];
+    std::vector<std::unique_ptr<Storage>> owned_files;
+    std::vector<ScannedEntry> entries;
+    std::map<std::string, Ticket> tickets;
+    scan_inputs(run, inputs, keys, hk, owned_files, entries, tickets);
+
+    std::vector<std::unique_ptr<Nca>> ncas;
+    for (auto& e : entries) {
+        std::string n = lower(e.name);
+        if (!ends_with(n, ".nca") && !ends_with(n, ".ncz")) continue;
+        if (ends_with(n, ".ncz")) fail("%s: compressed NCZ content is not supported; use an uncompressed NSP/XCI", e.name.c_str());
+        auto nca = open_nca(e.nsp, e.off, e.size, e.name, keys, hk, tickets);
+        if (nca && nca->content_type == 0) {
+            nca->src = e.cont;
+            ncas.push_back(std::move(nca));
+        }
+    }
+    secure_zero(hk, sizeof hk);
+    if (ncas.empty()) fail("no program NCA (Base or Update) found in the NSP/XCI file(s)");
+
+    uint64_t app = opt.title_id & ~0xFFFull;
+    if (!app) app = ncas[0]->title_id & ~0xFFFull;
+    Nca *base = nullptr, *patch = nullptr;
+    for (auto& n : ncas) {
+        if ((n->title_id & ~0xFFFull) != app) continue;
+        bool is_patch = false;
+        for (int i = 0; i < 4; i++)
+            if (n->sec[i].present && n->sec[i].partition() == 0) is_patch |= n->sec[i].is_patch();
+        if (is_patch) patch = n.get();
+        else base = n.get();
+    }
+    Nca* target = patch ? patch : base;
+    if (!target) fail("no program NCA matching title %s", tid_str(app).c_str());
+    if (!target->key_ok) fail("%s (%s): %s", target->name.c_str(), target->src.c_str(), target->key_problem.c_str());
+
+    run.log("title %s (%s): extracting ExeFS from %s (%s)", tid_str(target->title_id).c_str(),
+            patch ? "update" : "base", target->name.c_str(), target->src.c_str());
+    for (int i = 0; i < 4; i++) {
+        if (target->sec[i].present)
+            run.log("  section %d: %s, crypt %d%s%s, %.2f MiB", i, target->sec[i].partition() ? "PFS0" : "RomFS",
+                    target->sec[i].crypt(), target->sec[i].is_sparse() ? ", sparse" : "",
+                    target->sec[i].is_patch() ? ", patch" : "", double(target->sec[i].size) / 1048576.0);
+    }
+    std::vector<uint8_t> pfs = read_verified_exefs(*target);
+
+    uint32_t count = rd32(pfs.data() + 4), strsz = rd32(pfs.data() + 8);
+    uint64_t data0 = 16 + uint64_t(count) * 0x18 + strsz;
+    if (data0 > pfs.size()) fail("ExeFS header truncated");
+    std::string exefs_dir = opt.out_dir + "/exefs";
+    mkdirs(exefs_dir);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t* e = pfs.data() + 16 + i * 0x18;
+        uint64_t off = data0 + rd64(e), size = rd64(e + 8);
+        uint32_t so = rd32(e + 16);
+        if (off + size > pfs.size() || so >= strsz) fail("ExeFS entry %u out of range", i);
+        const char* nm = reinterpret_cast<const char*>(pfs.data() + 16 + count * 0x18 + so);
+        std::string name(nm, strnlen(nm, strsz - so));
+        if (name.empty() || name.find('/') != std::string::npos || name[0] == '.') fail("ExeFS: unsafe file name");
+        Writer w(exefs_dir + "/" + name);
+        w.write(pfs.data() + off, size_t(size));
+        w.commit();
+        run.log("exefs: %s (%llu bytes)", name.c_str(), (unsigned long long)size);
+    }
+    run.pr.phase = "done";
+    run.report(true);
+    return 0;
+}
+
 }  // namespace
 
 int run_import(const std::vector<InputFile>& inputs, const Options& opt, std::string& error) {
@@ -1565,6 +1646,22 @@ int run_import_dlc(const std::vector<InputFile>& inputs, const Options& opt,
     Run run(opt);
     try {
         return import_dlc_main(run, inputs, imported_indices, error);
+    } catch (const Cancelled&) {
+        error = "cancelled";
+        return 4;
+    } catch (const Fail& e) {
+        error = e.what();
+        return 1;
+    } catch (const std::bad_alloc&) {
+        error = "out of memory";
+        return 1;
+    }
+}
+
+int run_extract_exefs(const std::vector<InputFile>& inputs, const Options& opt, std::string& error) {
+    Run run(opt);
+    try {
+        return extract_exefs_main(run, inputs, error);
     } catch (const Cancelled&) {
         error = "cancelled";
         return 4;

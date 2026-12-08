@@ -45,4 +45,8 @@ int run_import(const std::vector<InputFile>& inputs, const Options& opt, std::st
 int run_import_dlc(const std::vector<InputFile>& inputs, const Options& opt,
                    std::vector<int>& imported_indices, std::string& error);
 
+// Extract raw ExeFS files (main, sdk, subsdk*, main.npdm, ...) from a Base or standalone Update NSP/XCI
+// into <out_dir>/exefs/. 0 on success; else error is set (never key material).
+int run_extract_exefs(const std::vector<InputFile>& inputs, const Options& opt, std::string& error);
+
 }  // namespace nxi
