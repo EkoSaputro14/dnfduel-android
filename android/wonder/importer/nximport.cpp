@@ -305,6 +305,35 @@ struct IndirectStorage : Storage {
     Storage* st[2];
     std::vector<uint64_t> v, p;
     std::vector<int32_t> si;
+    bool is_patch_only(uint64_t off, uint64_t n) const {
+        if (off + n > size) return false;
+        while (n) {
+            size_t i = size_t(std::upper_bound(v.begin(), v.end(), off) - v.begin());
+            if (i == 0) return false;
+            i--;
+            if (si[i] != 1) return false;
+            uint64_t seg_end = i + 1 < v.size() ? v[i + 1] : size;
+            uint64_t m = std::min<uint64_t>(n, seg_end - off);
+            off += m, n -= m;
+        }
+        return true;
+    }
+    void count_storage_bytes(uint64_t off, uint64_t n, uint64_t& patch_bytes, uint64_t& base_bytes) const {
+        patch_bytes = 0;
+        base_bytes = 0;
+        if (off >= size) return;
+        if (off + n > size) n = size - off;
+        while (n) {
+            size_t i = size_t(std::upper_bound(v.begin(), v.end(), off) - v.begin());
+            if (i == 0) break;
+            i--;
+            uint64_t seg_end = i + 1 < v.size() ? v[i + 1] : size;
+            uint64_t m = std::min<uint64_t>(n, seg_end - off);
+            if (si[i] == 1) patch_bytes += m;
+            else base_bytes += m;
+            off += m, n -= m;
+        }
+    }
     void read(uint64_t off, void* dst, size_t n) override {
         if (off + n > size) fail("read past the end of the patched RomFS");
         uint8_t* out = static_cast<uint8_t*>(dst);
@@ -316,6 +345,7 @@ struct IndirectStorage : Storage {
             size_t m = size_t(std::min<uint64_t>(n, seg_end - off));
             int32_t s = si[i];
             if (s != 0 && s != 1) fail("patched RomFS: bad storage index %d", s);
+            if (!st[s]) fail("patched RomFS: base storage required at offset %llu", (unsigned long long)off);
             st[s]->read(p[i] + (off - v[i]), out, m);
             out += m, off += m, n -= m;
         }
@@ -605,7 +635,7 @@ Storage* sparse_section(Nca& n, int i) {
 }
 
 // The patched section: indirect over (base section, CTR-Ex physical data).
-Storage* patched_section(Nca& n, int i, Storage* base) {
+IndirectStorage* patched_section(Nca& n, int i, Storage* base) {
     Section& s = n.sec[i];
     if (!n.key_ok) fail("%s: %s", n.name.c_str(), n.key_problem.c_str());
     const uint8_t* fs = s.fs;
@@ -648,8 +678,9 @@ Storage* patched_section(Nca& n, int i, Storage* base) {
     }
     in->size = ti.end;
     if (in->v.empty() || in->v[0] != 0) fail("%s: indirect table does not start at 0", n.name.c_str());
+    IndirectStorage* out = in.get();
     n.owned.push_back(std::move(in));
-    return n.owned.back().get();
+    return out;
 }
 
 // ---- IVFC (RomFS hash tree) ----
@@ -1549,7 +1580,7 @@ int import_dlc_main(Run& run, const std::vector<InputFile>& inputs, std::vector<
     return 0;
 }
 
-int extract_exefs_main(Run& run, const std::vector<InputFile>& inputs, std::string&) {
+int extract_exefs_main(Run& run, const std::vector<InputFile>& inputs, bool with_romfs_overlay) {
     const Options& opt = run.opt;
     if (!crypto_self_test()) fail("internal error: crypto self-test failed");
     if (opt.out_dir.empty()) fail("no output folder");
@@ -1592,11 +1623,14 @@ int extract_exefs_main(Run& run, const std::vector<InputFile>& inputs, std::stri
 
     run.log("title %s (%s): extracting ExeFS from %s (%s)", tid_str(target->title_id).c_str(),
             patch ? "update" : "base", target->name.c_str(), target->src.c_str());
+    int romfs_sec = -1;
     for (int i = 0; i < 4; i++) {
-        if (target->sec[i].present)
+        if (target->sec[i].present) {
             run.log("  section %d: %s, crypt %d%s%s, %.2f MiB", i, target->sec[i].partition() ? "PFS0" : "RomFS",
                     target->sec[i].crypt(), target->sec[i].is_sparse() ? ", sparse" : "",
                     target->sec[i].is_patch() ? ", patch" : "", double(target->sec[i].size) / 1048576.0);
+            if (target->sec[i].partition() == 0 && romfs_sec < 0) romfs_sec = i;
+        }
     }
     std::vector<uint8_t> pfs = read_verified_exefs(*target);
 
@@ -1618,6 +1652,98 @@ int extract_exefs_main(Run& run, const std::vector<InputFile>& inputs, std::stri
         w.commit();
         run.log("exefs: %s (%llu bytes)", name.c_str(), (unsigned long long)size);
     }
+
+    if (with_romfs_overlay && romfs_sec >= 0) {
+        std::string romfs_dir = opt.out_dir + "/romfs";
+        mkdirs(romfs_dir);
+        std::vector<uint8_t> buf(kChunk);
+        if (target->sec[romfs_sec].is_patch()) {
+            IndirectStorage* ind = patched_section(*target, romfs_sec, nullptr);
+            const uint8_t* iv = target->sec[romfs_sec].fs + 0x8;
+            if (rd32(iv) != 0x43465649) fail("%s: RomFS section without IVFC header", target->name.c_str());
+            uint32_t levels = rd32(iv + 0xC);
+            if (levels < 2 || levels > 7) fail("%s: IVFC with %u levels", target->name.c_str(), levels);
+            const uint8_t* lv = iv + 0x10 + 0x18 * (levels - 2);
+            uint64_t rom_off = rd64(lv), rom_size = rd64(lv + 8);
+            if (rom_off + rom_size > ind->size || rom_size < 0x50) fail("%s: RomFS lies outside patch container", target->name.c_str());
+            if (!ind->is_patch_only(rom_off, 0x50)) fail("%s: RomFS header relies on base NSP (cannot read overlay)", target->name.c_str());
+            uint8_t rh[0x50];
+            ind->read(rom_off, rh, sizeof rh);
+            if (rd64(rh) != 0x50) fail("%s: RomFS header not recognised", target->name.c_str());
+            uint64_t dir_off = rd64(rh + 0x18), dir_size = rd64(rh + 0x20),
+                     file_off = rd64(rh + 0x38), file_size_ = rd64(rh + 0x40),
+                     data_off = rd64(rh + 0x48);
+            if (dir_size > (64u << 20) || file_size_ > (64u << 20)) fail("%s: RomFS tables implausibly large", target->name.c_str());
+            if (!ind->is_patch_only(rom_off + dir_off, dir_size) || !ind->is_patch_only(rom_off + file_off, file_size_))
+                fail("%s: RomFS directory/file tables depend on base NSP (full Base+Update import needed)", target->name.c_str());
+            std::vector<uint8_t> dirs(dir_size), files(file_size_);
+            if (dir_size > 0) ind->read(rom_off + dir_off, dirs.data(), dirs.size());
+            if (file_size_ > 0) ind->read(rom_off + file_off, files.data(), files.size());
+            std::vector<RomfsFile> list;
+            std::vector<std::string> dir_list;
+            if (dir_size >= 0x18) walk_romfs(dirs, files, 0, "", list, dir_list, 0);
+            for (const auto& dname : dir_list) mkdirs(romfs_dir + "/" + dname);
+            size_t n_patch = 0, n_base = 0;
+            for (const auto& f : list) {
+                uint64_t abs_off = rom_off + data_off + f.off;
+                if (ind->is_patch_only(abs_off, f.size)) {
+                    Writer w(romfs_dir + "/" + f.path);
+                    for (uint64_t pos = 0; pos < f.size;) {
+                        size_t m = size_t(std::min<uint64_t>(buf.size(), f.size - pos));
+                        ind->read(abs_off + pos, buf.data(), m);
+                        w.write(buf.data(), m);
+                        pos += m;
+                    }
+                    w.commit();
+                    n_patch++;
+                    run.log("romfs patch: %s (%llu bytes)", f.path.c_str(), (unsigned long long)f.size);
+                } else {
+                    n_base++;
+                    uint64_t patch_b = 0, base_b = 0;
+                    ind->count_storage_bytes(abs_off, f.size, patch_b, base_b);
+                    run.log("romfs base-dependent (skipped): %s (%llu bytes: %llu patch + %llu base)",
+                            f.path.c_str(), (unsigned long long)f.size,
+                            (unsigned long long)patch_b, (unsigned long long)base_b);
+                }
+            }
+            run.log("update overlay summary: %zu patched files written, %zu base-dependent files skipped", n_patch, n_base);
+            if (n_base > 0) {
+                run.log("note: %zu file(s) reference blocks from the Base NSP/XCI; run full import with Base + Update together to merge them", n_base);
+            }
+        } else {
+            Storage* sec = target->sec[romfs_sec].is_sparse() ? sparse_section(*target, romfs_sec)
+                                                               : plain_section(*target, romfs_sec);
+            auto rom = open_ivfc(sec, target->sec[romfs_sec].fs, target->name);
+            if (rom->size >= 0x50) {
+                uint8_t rh[0x50];
+                rom->read(0, rh, sizeof rh);
+                if (rd64(rh) != 0x50) fail("%s: RomFS header not recognised", target->name.c_str());
+                uint64_t dir_off = rd64(rh + 0x18), dir_size = rd64(rh + 0x20),
+                         file_off = rd64(rh + 0x38), file_size_ = rd64(rh + 0x40),
+                         data_off = rd64(rh + 0x48);
+                if (dir_size > (64u << 20) || file_size_ > (64u << 20)) fail("%s: RomFS tables implausibly large", target->name.c_str());
+                std::vector<uint8_t> dirs(dir_size), files(file_size_);
+                if (dir_size > 0) rom->read(dir_off, dirs.data(), dirs.size());
+                if (file_size_ > 0) rom->read(file_off, files.data(), files.size());
+                std::vector<RomfsFile> list;
+                std::vector<std::string> dir_list;
+                if (dir_size >= 0x18) walk_romfs(dirs, files, 0, "", list, dir_list, 0);
+                for (const auto& dname : dir_list) mkdirs(romfs_dir + "/" + dname);
+                for (const auto& f : list) {
+                    Writer w(romfs_dir + "/" + f.path);
+                    for (uint64_t pos = 0; pos < f.size;) {
+                        size_t m = size_t(std::min<uint64_t>(buf.size(), f.size - pos));
+                        rom->read(data_off + f.off + pos, buf.data(), m);
+                        w.write(buf.data(), m);
+                        pos += m;
+                    }
+                    w.commit();
+                }
+                run.log("romfs full: extracted %zu files", list.size());
+            }
+        }
+    }
+
     run.pr.phase = "done";
     run.report(true);
     return 0;
@@ -1661,7 +1787,23 @@ int run_import_dlc(const std::vector<InputFile>& inputs, const Options& opt,
 int run_extract_exefs(const std::vector<InputFile>& inputs, const Options& opt, std::string& error) {
     Run run(opt);
     try {
-        return extract_exefs_main(run, inputs, error);
+        return extract_exefs_main(run, inputs, false);
+    } catch (const Cancelled&) {
+        error = "cancelled";
+        return 4;
+    } catch (const Fail& e) {
+        error = e.what();
+        return 1;
+    } catch (const std::bad_alloc&) {
+        error = "out of memory";
+        return 1;
+    }
+}
+
+int run_extract_update_overlay(const std::vector<InputFile>& inputs, const Options& opt, std::string& error) {
+    Run run(opt);
+    try {
+        return extract_exefs_main(run, inputs, true);
     } catch (const Cancelled&) {
         error = "cancelled";
         return 4;

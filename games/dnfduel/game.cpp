@@ -1,4 +1,4 @@
-// DNF Duel (0100380017D3E000, BID 7E3B875A3F823346): Unreal Engine 4 (RED) + NVN.
+// DNF Duel (0100380017D3E000, BID 7E3B875A3F823346 v1.0.1 / 96C3649FD053BFC7 v1.8.1): Unreal Engine 4 (RED) + NVN.
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -78,6 +78,8 @@ std::string read_utf16(uint64_t ptr, int max_chars = 128) {
 }
 
 uint64_t g_real_pak_read_req = 0, g_real_bulk_req = 0, g_real_open_async_read = 0, g_main_base = 0;
+uint64_t g_pak_async_vtable = 0x6c68208ull;
+uint64_t g_name_none_off = 0x805bb40ull;
 
 struct BulkStreamCtx {
     bool active = false;
@@ -99,7 +101,7 @@ void hle_open_async_read(CPU& c) {
     if (g_bulk_ctx.flags & 0x100u) return;
 
     const uint64_t vt = ld<uint64_t>(h);
-    if (vt != g_main_base + 0x6c68208ull) return;  // FPakAsyncReadFileHandle vtable
+    if (vt != g_main_base + g_pak_async_vtable) return;  // FPakAsyncReadFileHandle vtable
 
     const uint64_t uasset_sz = ld<uint64_t>(h + 0x28);
     if (uasset_sz == 0) return;
@@ -212,7 +214,7 @@ void hle_pak_read_req(CPU& c) {
         const int32_t blocks_num = ld<int32_t>(handle + 0xd8);
         const int32_t m1 = ld<int32_t>(handle + 0x144);
         const int32_t m2 = ld<int32_t>(handle + 0x148);
-        const uint32_t none_idx = g_main_base ? ld<uint32_t>(g_main_base + 0x805bb40ull) : 0u;
+        const uint32_t none_idx = g_main_base ? ld<uint32_t>(g_main_base + g_name_none_off) : 0u;
         const bool is_none = (m2 == 0) && (m1 == int32_t(none_idx) || m1 == 0);
         const bool is_compressed = !is_none;
         int64_t max_bytes = 0;
@@ -1022,12 +1024,74 @@ void game::after_init() {
             return true;
         };
 
-        bool sig1_ok = false, sig2_ok = false;
+        struct BuildProfile {
+            const char* version;
+            const char* build_id;
+            uint64_t null_guard1;
+            uint64_t null_guard2;
+            uint64_t g_black_texture;
+            uint64_t pak_async_vtable;
+            uint64_t name_none;
+            uint64_t open_async_read;
+            uint64_t bulk_req;
+            uint64_t pak_read_req;
+            uint64_t busy_spin;
+            uint64_t res_site1;
+            uint32_t res_site1_exp[4];
+            uint64_t res_site2;
+            uint32_t res_site2_exp[4];
+            uint64_t screen_pct_cvar;
+            uint64_t res_clamp;
+            uint64_t media_open;
+            uint64_t media_tick;
+        };
+        static const uint32_t kNullGuard1Exp[4] = {0xf9403d08u, 0xf9400908u, 0xf907e268u, 0xb9433a88u};
+        static const uint32_t kNullGuard2Exp[4] = {0x292b2bb4u, 0x292c2fa9u, 0xf9418908u, 0xf9403d08u};
+        static const BuildProfile kBuildProfiles[] = {
+            {
+                "v1.0.1", "7E3B875A3F823346",
+                0xbbcbd0ull, 0xbe54ccull, 0x87c0fc0ull,
+                0x6c68208ull, 0x805bb40ull,
+                0xc3601cull, 0xf0fa48ull, 0xc6a8e8ull,
+                0x19f92c8ull,
+                0xcecfc0ull, {0xbd400560u, 0x1e22c000u, 0x90036fe8u, 0xf946d114u},
+                0x1269c50ull, {0xbd400540u, 0x1e22c000u, 0xf00343e8u, 0xf946d114u},
+                0x7ae8da0ull, 0x180eb00ull,
+                0x1962878ull, 0x1700f08ull,
+            },
+            {
+                "v1.8.1", "96C3649FD053BFC7",
+                0xbec400ull, 0xc14cfcull, 0x87f8fe0ull,
+                0x6c9f230ull, 0x80933c0ull,
+                0xc6584cull, 0xf3e498ull, 0xc9a118ull,
+                0x19d29a8ull,
+                0xd20980ull, {0xbd400560u, 0x1e22c000u, 0x90037008u, 0xf9427914u},
+                0x1260cf0ull, {0xbd400540u, 0x1e22c000u, 0x90034608u, 0xf9427914u},
+                0x7b204f0ull, 0x17e5f90ull,
+                0x19410d8ull, 0x16d57e8ull,
+            },
+        };
+
+        const BuildProfile* prof = nullptr;
+        for (const auto& p : kBuildProfiles) {
+            if (std::memcmp(reinterpret_cast<const void*>(main_mod->base + p.null_guard1), kNullGuard1Exp, 16) == 0 &&
+                std::memcmp(reinterpret_cast<const void*>(main_mod->base + p.null_guard2), kNullGuard2Exp, 16) == 0) {
+                prof = &p;
+                break;
+            }
+        }
+        if (!prof) {
+            log("dnfduel: skipping raw-offset hooks (unrecognized main build; supported: v1.0.1 7E3B875A3F823346, v1.8.1 96C3649FD053BFC7)");
+            return;
+        }
+        g_pak_async_vtable = prof->pak_async_vtable;
+        g_name_none_off = prof->name_none;
+        log("dnfduel: matched build profile %s (%s)", prof->version, prof->build_id);
+
         // 1. Guard FViewInfo::SetupUniformBufferParameters ([GEngine+0x6e0]+0x78) against NULL,
-        // falling back to GBlackTexture->TextureRHI (main+0x87c0fc0 -> +0x10).
+        // falling back to GBlackTexture->TextureRHI (main+prof->g_black_texture -> +0x10).
         {
-            const uint64_t site = main_mod->base + 0xbbcbd0ull;
-            const uint32_t expected[4] = {0xf9403d08u, 0xf9400908u, 0xf907e268u, 0xb9433a88u};
+            const uint64_t site = main_mod->base + prof->null_guard1;
             void* cave = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (cave != MAP_FAILED) {
                 auto* w = static_cast<uint32_t*>(cave);
@@ -1041,23 +1105,20 @@ void game::after_init() {
                 w[7] = 0xb9433a88u;  // ldr w8, [x20, #0x338]
                 w[8] = 0x58000050u;  // ldr x16, +0x08 (w[10]: resume)
                 w[9] = 0xd61f0200u;  // br x16
-                *reinterpret_cast<uint64_t*>(w + 10) = main_mod->base + 0xbbcbe0ull;
-                *reinterpret_cast<uint64_t*>(w + 12) = main_mod->base + 0x87c0fc0ull;
-                if (install_tramp(site, expected, cave, 64)) {
-                    sig1_ok = true;
-                    log("dnfduel: patched null guard at main+bbcbd0 -> %p", cave);
-                }
-                else {
+                *reinterpret_cast<uint64_t*>(w + 10) = site + 16;
+                *reinterpret_cast<uint64_t*>(w + 12) = main_mod->base + prof->g_black_texture;
+                if (install_tramp(site, kNullGuard1Exp, cave, 64)) {
+                    log("dnfduel: patched null guard at main+%llx -> %p", (unsigned long long)prof->null_guard1, cave);
+                } else {
                     munmap(cave, 4096);
-                    log("dnfduel: main+bbcbd0 signature mismatch");
+                    log("dnfduel: main+%llx signature mismatch", (unsigned long long)prof->null_guard1);
                 }
             }
         }
 
         // 2. Guard Tonemap ([GEngine+0x310]+0x78) against NULL, falling back to GBlackTexture.
         {
-            const uint64_t site = main_mod->base + 0xbe54ccull;
-            const uint32_t expected[4] = {0x292b2bb4u, 0x292c2fa9u, 0xf9418908u, 0xf9403d08u};
+            const uint64_t site = main_mod->base + prof->null_guard2;
             void* cave = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (cave != MAP_FAILED) {
                 auto* w = static_cast<uint32_t*>(cave);
@@ -1069,39 +1130,32 @@ void game::after_init() {
                 w[5] = 0xb5000068u;  // cbnz x8, +0x0c (w[8])
                 w[6] = 0x580000c8u;  // ldr x8, +0x18 (w[12]: &GBlackTexture)
                 w[7] = 0xf9400108u;  // ldr x8, [x8]
-                w[8] = 0x58000050u;  // ldr x16, +0x08 (w[10]: resume at main+be54dc)
+                w[8] = 0x58000050u;  // ldr x16, +0x08 (w[10]: resume at site + 16)
                 w[9] = 0xd61f0200u;  // br x16
-                *reinterpret_cast<uint64_t*>(w + 10) = main_mod->base + 0xbe54dcull;
-                *reinterpret_cast<uint64_t*>(w + 12) = main_mod->base + 0x87c0fc0ull;
-                if (install_tramp(site, expected, cave, 64)) {
-                    sig2_ok = true;
-                    log("dnfduel: patched null guard at main+be54cc -> %p", cave);
-                }
-                else {
+                *reinterpret_cast<uint64_t*>(w + 10) = site + 16;
+                *reinterpret_cast<uint64_t*>(w + 12) = main_mod->base + prof->g_black_texture;
+                if (install_tramp(site, kNullGuard2Exp, cave, 64)) {
+                    log("dnfduel: patched null guard at main+%llx -> %p", (unsigned long long)prof->null_guard2, cave);
+                } else {
                     munmap(cave, 4096);
-                    log("dnfduel: main+be54cc signature mismatch");
+                    log("dnfduel: main+%llx signature mismatch", (unsigned long long)prof->null_guard2);
                 }
             }
         }
 
-        if (!sig1_ok || !sig2_ok) {
-            log("dnfduel: skipping raw-offset hooks (expected main build %s; code signatures did not match)",
-                game::kInfo.main_build_id ? game::kInfo.main_build_id : "?");
-            return;
-        }
-
         // 3. Redirect .uasset BulkData streaming requests that cross into .uexp & guard OOB ReadRequests.
-        g_real_open_async_read = hook_function(main_mod->base + 0xc3601cull, hle_open_async_read);
-        g_real_bulk_req = hook_function(main_mod->base + 0xf0fa48ull, hle_bulk_req);
-        g_real_pak_read_req = hook_function(main_mod->base + 0xc6a8e8ull, hle_pak_read_req);
-        log("dnfduel: hooked main+c3601c -> %llx, main+f0fa48 -> %llx, main+c6a8e8 -> %llx",
-            (unsigned long long)g_real_open_async_read, (unsigned long long)g_real_bulk_req,
-            (unsigned long long)g_real_pak_read_req);
+        g_real_open_async_read = hook_function(main_mod->base + prof->open_async_read, hle_open_async_read);
+        g_real_bulk_req = hook_function(main_mod->base + prof->bulk_req, hle_bulk_req);
+        g_real_pak_read_req = hook_function(main_mod->base + prof->pak_read_req, hle_pak_read_req);
+        log("dnfduel: hooked main+%llx -> %llx, main+%llx -> %llx, main+%llx -> %llx",
+            (unsigned long long)prof->open_async_read, (unsigned long long)g_real_open_async_read,
+            (unsigned long long)prof->bulk_req, (unsigned long long)g_real_bulk_req,
+            (unsigned long long)prof->pak_read_req, (unsigned long long)g_real_pak_read_req);
 
-        // 3b. Mitigate UE4 background worker busy-spin at main+19f92c8 (32% total CPU on idle poll).
+        // 3b. Mitigate UE4 background worker busy-spin at prof->busy_spin (32% total CPU on idle poll).
         // Keep fast-path queue checks in registers and only nanosleep(500 us) when all queues & exit flag are idle.
         if (!(std::getenv("NX_NO_SPIN_FIX") && std::getenv("NX_NO_SPIN_FIX")[0] == '1')) {
-            const uint64_t site = main_mod->base + 0x19f92c8ull;
+            const uint64_t site = main_mod->base + prof->busy_spin;
             const uint32_t expected[4] = {0xf9406668u, 0xb50000e8u, 0xf9407268u, 0xb5000428u};
             void* cave = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (cave != MAP_FAILED) {
@@ -1117,17 +1171,17 @@ void game::after_init() {
                 w[32] = 0xa94427e8u; w[33] = 0xa9452feau; w[34] = 0xa94637ecu; w[35] = 0xa9473feeu;
                 w[36] = 0xa94847f0u; w[37] = 0xa9497bfdu; w[38] = 0x910483ffu; w[39] = 0x17ffffd9u;
                 w[40] = 0x58000050u; w[41] = 0xd61f0200u;
-                *reinterpret_cast<uint64_t*>(w + 42) = main_mod->base + 0x19f92e8ull;
+                *reinterpret_cast<uint64_t*>(w + 42) = site + 0x20;
                 w[44] = 0x58000050u; w[45] = 0xd61f0200u;
-                *reinterpret_cast<uint64_t*>(w + 46) = main_mod->base + 0x19f9358ull;
+                *reinterpret_cast<uint64_t*>(w + 46) = site + 0x90;
                 w[48] = 0x58000050u; w[49] = 0xd61f0200u;
-                *reinterpret_cast<uint64_t*>(w + 50) = main_mod->base + 0x19f9438ull;
+                *reinterpret_cast<uint64_t*>(w + 50) = site + 0x170;
                 *reinterpret_cast<uint64_t*>(w + 52) = reinterpret_cast<uint64_t>(&dnf_spin_sleep_us);
                 if (install_tramp(site, expected, cave, 256)) {
-                    log("dnfduel: patched busy-spin wait at main+19f92c8 -> %p", cave);
+                    log("dnfduel: patched busy-spin wait at main+%llx -> %p", (unsigned long long)prof->busy_spin, cave);
                 } else {
                     munmap(cave, 4096);
-                    log("dnfduel: main+19f92c8 signature mismatch");
+                    log("dnfduel: main+%llx signature mismatch", (unsigned long long)prof->busy_spin);
                 }
             }
         }
@@ -1143,11 +1197,11 @@ void game::after_init() {
 
             struct ResPatchSite {
                 uint64_t off;
-                uint32_t expected[4];
+                const uint32_t* expected;
             };
-            static const ResPatchSite kResSites[] = {
-                {0xcecfc0ull, {0xbd400560u, 0x1e22c000u, 0x90036fe8u, 0xf946d114u}},
-                {0x1269c50ull, {0xbd400540u, 0x1e22c000u, 0xf00343e8u, 0xf946d114u}},
+            const ResPatchSite kResSites[] = {
+                {prof->res_site1, prof->res_site1_exp},
+                {prof->res_site2, prof->res_site2_exp},
             };
             for (const auto& rs : kResSites) {
                 const uint64_t site = main_mod->base + rs.off;
@@ -1157,12 +1211,12 @@ void game::after_init() {
                     w[0] = movz_w8;      // movz w8, #hi16, lsl #16
                     w[1] = 0x1e270100u;  // fmov s0, w8
                     w[2] = 0x1e22c000u;  // fcvt d0, s0
-                    w[3] = 0x580000a8u;  // ldr x8, +0x14 (w[8]: main+0x7ae8da0)
+                    w[3] = 0x580000a8u;  // ldr x8, +0x14 (w[8]: CVar ScreenPercentage ptr)
                     w[4] = 0xf9400114u;  // ldr x20, [x8]
                     w[5] = 0x580000b0u;  // ldr x16, +0x14 (w[10]: site + 16)
                     w[6] = 0xd61f0200u;  // br x16
                     w[7] = 0xd503201fu;  // nop
-                    *reinterpret_cast<uint64_t*>(w + 8) = main_mod->base + 0x7ae8da0ull;
+                    *reinterpret_cast<uint64_t*>(w + 8) = main_mod->base + prof->screen_pct_cvar;
                     *reinterpret_cast<uint64_t*>(w + 10) = site + 16;
                     if (install_tramp(site, rs.expected, cave, 64)) {
                         log("dnfduel: patched ScreenPercentage %d%% at main+%llx -> %p",
@@ -1174,7 +1228,7 @@ void game::after_init() {
                 }
             }
 
-            const uint64_t site3 = main_mod->base + 0x180eb00ull;
+            const uint64_t site3 = main_mod->base + prof->res_clamp;
             const uint32_t exp3[4] = {0x52a85908u, 0x1e270101u, 0x1e249002u, 0x1e222000u};
             if (std::memcmp(reinterpret_cast<const void*>(site3), exp3, sizeof(exp3)) == 0) {
                 const uintptr_t pg = site3 & ~4095ull;
@@ -1185,14 +1239,15 @@ void game::after_init() {
                 w3[2] = 0x1e204022u;  // fmov s2, s1 (forces clamp output = pct)
                 mprotect(reinterpret_cast<void*>(pg), pg_len, PROT_READ | PROT_EXEC);
                 __builtin___clear_cache(reinterpret_cast<char*>(site3), reinterpret_cast<char*>(site3) + 16);
-                log("dnfduel: patched SetScreenPercentage clamp %d%% at main+180eb00", target_screen_pct);
+                log("dnfduel: patched SetScreenPercentage clamp %d%% at main+%llx",
+                    target_screen_pct, (unsigned long long)prof->res_clamp);
             } else {
-                log("dnfduel: main+180eb00 signature mismatch");
+                log("dnfduel: main+%llx signature mismatch", (unsigned long long)prof->res_clamp);
             }
         }
 
-        // 4. Unblock FSwitchMediaPlayer::Open (main+1962878) when movies cannot open: signal MediaOpened ->
-        // PlaybackEndReached on TickFetch (main+1700f08) so UE4 transitions past pre-rendered intro movies.
+        // 4. Unblock FSwitchMediaPlayer::Open (prof->media_open) when movies cannot open: signal MediaOpened ->
+        // PlaybackEndReached on TickFetch (prof->media_tick) so UE4 transitions past pre-rendered intro movies.
         static uint64_t real_media_open = 0, real_media_tick = 0;
         static uint64_t g_stub_player = 0;
         static int g_play_ticks = 0;
@@ -1205,7 +1260,7 @@ void game::after_init() {
             c.x[1] = ev;
             call(c, fn);
         };
-        real_media_open = hook_function(main_mod->base + 0x1962878ull, +[](CPU& c) {
+        real_media_open = hook_function(main_mod->base + prof->media_open, +[](CPU& c) {
             uint64_t self = c.x[0], url_str = c.x[1], caller = c.x[30];
             std::string url = url_str ? read_utf16(ld<uint64_t>(url_str), 200) : "";
             call(c, real_media_open);
@@ -1223,7 +1278,7 @@ void game::after_init() {
                 c.x[0] = 1;
             }
         });
-        real_media_tick = hook_function(main_mod->base + 0x1700f08ull, +[](CPU& c) {
+        real_media_tick = hook_function(main_mod->base + prof->media_tick, +[](CPU& c) {
             uint64_t self = c.x[0];
             if (self && self == g_stub_player) {
                 uint32_t state = ld<uint32_t>(self + 0x20);

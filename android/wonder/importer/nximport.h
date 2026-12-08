@@ -49,4 +49,8 @@ int run_import_dlc(const std::vector<InputFile>& inputs, const Options& opt,
 // into <out_dir>/exefs/. 0 on success; else error is set (never key material).
 int run_extract_exefs(const std::vector<InputFile>& inputs, const Options& opt, std::string& error);
 
+// Extract ExeFS + all 100%-patch-contained RomFS files from a standalone Update NSP/XCI (no Base NSP needed)
+// into <out_dir>/exefs/ and <out_dir>/romfs/. Untouched Base-only RomFS files are skipped and logged.
+int run_extract_update_overlay(const std::vector<InputFile>& inputs, const Options& opt, std::string& error);
+
 }  // namespace nxi
