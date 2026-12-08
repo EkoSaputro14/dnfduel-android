@@ -176,8 +176,8 @@ public class Launcher extends Activity {
         boolean looksUpdate = update;
         if (!game || (update && !lower.endsWith(".nsp")) || (update != looksUpdate && size >= 0)) {
             tell(t("Archivo no válido", "Not the right file"), update
-                    ? t("Elige el .nsp de la actualización 1.0.1 (v131072, unos 24 MB).",
-                            "Choose update 1.0.1's .nsp (v131072, about 24 MB).")
+                    ? t("Elige el .nsp de la actualización 1.0.1 o 1.8.1.",
+                            "Choose update 1.0.1 or 1.8.1's .nsp.")
                     : t("Elige el .xci o .nsp del juego base (el grande, no la actualización).",
                             "Choose the base game's .xci or .nsp (the big one, not the update)."));
             return;
@@ -306,7 +306,18 @@ public class Launcher extends Activity {
         return new File(d, fallbackRel);
     }
 
+    boolean hasDirectNsp() {
+        String nsp = config.get("NX_GAME_NSP");
+        String keys = config.get("NX_KEYS");
+        if (nsp == null || nsp.isEmpty() || keys == null || keys.isEmpty()) return false;
+        if (!new File(nsp).canRead() || !new File(keys).canRead()) return false;
+        String upd = config.get("NX_UPDATE_NSP");
+        if (upd != null && !upd.isEmpty() && !new File(upd).canRead()) return false;
+        return true;
+    }
+
     List<String> missingData() {
+        if (hasDirectNsp()) return new ArrayList<>();
         List<String> missing = new ArrayList<>();
         File d = dataDir();
         File romfs = customDir("romfs", "extract/romfs");
@@ -325,6 +336,7 @@ public class Launcher extends Activity {
 
     // Null when exefs/main is missing or a valid NSO image (US/EU/JP/Asia builds are all accepted).
     String wrongBuild() {
+        if (hasDirectNsp()) return null;
         File main = new File(customDir("exefs", "exefs"), "main");
         if (!main.canRead()) return null;
         byte[] magic = new byte[4];
@@ -849,10 +861,10 @@ public class Launcher extends Activity {
             play.setText(t("Dar permiso", "Grant access"));
         } else if (!dataReady() && !readable(gameUri(false))) {
             status.setText(t("Elige tu juego base de DNF Duel (.xci o .nsp, juego base de "
-                            + "EE. UU.), luego la actualización 1.0.1 y tus claves. La app prepara el juego una sola vez "
+                            + "EE. UU.), luego la actualización 1.0.1 / 1.8.1 y tus claves. La app prepara el juego una sola vez "
                             + "(unos 2 GB en el almacenamiento).",
                     "Choose your DNF Duel base game (.xci or .nsp, the US base game), then "
-                            + "update 1.0.1 and your keys. The app prepares the game once (about 2 GB of storage)."));
+                            + "update 1.0.1 / 1.8.1 and your keys. The app prepares the game once (about 2 GB of storage)."));
             play.setText(t("Elegir el juego base", "Choose the base game"));
         } else if (!dataReady() && !hasKeys()) {
             status.setText(t("Falta tu prod.keys (y title.keys si tu volcado lo necesita).",
@@ -865,6 +877,12 @@ public class Launcher extends Activity {
                     "Ready to prepare: %s%s. It writes the game to Internal storage/%s "
                             + "(shaders are translated on the fly).", gameName(false), upd, DATA));
             play.setText(t("Preparar el juego", "Prepare the game"));
+        } else if (hasDirectNsp()) {
+            String bname = new File(config.get("NX_GAME_NSP")).getName();
+            String upd = config.get("NX_UPDATE_NSP");
+            String info = (upd != null && !upd.isEmpty()) ? (bname + " + " + new File(upd).getName()) : bname;
+            status.setText(Lang.f("Listo (NSP directo): %s", "Data ready (direct NSP): %s", info));
+            play.setText(t("Jugar", "Play"));
         } else {
             status.setText(Lang.f("Datos listos: %s", "Data ready: %s", dataDir().getPath()));
             play.setText(t("Jugar", "Play"));
