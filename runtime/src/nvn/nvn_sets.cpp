@@ -411,8 +411,24 @@ void texture_for(uint64_t handle, uint64_t& texture, SamplerInfo& sampler, ViewI
 // gather_textures left them), storage images (set 3). Records uploads and layout changes, so it runs outside render
 // passes when textures or images need them. A set is allocated when its first binding is written: the sets no stage
 // declares anything in (usually two of the four) are neither allocated nor bound.
-std::map<std::tuple<VkBuffer, uint64_t, uint64_t, VkFormat>, VkBufferView> g_submit_bviews;
-std::map<std::tuple<VkBuffer, uint64_t, uint64_t, VkFormat>, VkBufferView> g_cached_bviews;
+struct BViewKey {
+    VkBuffer buf;
+    uint64_t off, len;
+    VkFormat fmt;
+    bool operator==(const BViewKey& o) const {
+        return buf == o.buf && off == o.off && len == o.len && fmt == o.fmt;
+    }
+};
+struct BViewKeyHash {
+    size_t operator()(const BViewKey& k) const {
+        uint64_t h = reinterpret_cast<uint64_t>(k.buf) * 0x9E3779B97F4A7C15ull;
+        h ^= k.off * 0xBF58476D1CE4E5B9ull;
+        h ^= (k.len << 16) ^ uint64_t(k.fmt);
+        return size_t(h ^ (h >> 32));
+    }
+};
+std::unordered_map<BViewKey, VkBufferView, BViewKeyHash> g_submit_bviews;
+std::unordered_map<BViewKey, VkBufferView, BViewKeyHash> g_cached_bviews;
 struct TexelViewKey {
     uint64_t tex;
     uint32_t fmt;
@@ -482,7 +498,7 @@ VkBufferView texel_buffer_view(VkCommandBuffer cb, uint64_t texture, const ViewI
         g_upload_kind = kUploadOther;
     }
     if (!u.buffer) return dummy_texel_view(shape);
-    auto key = std::make_tuple(u.buffer, u.offset, bytes, fmt);
+    BViewKey key{u.buffer, u.offset, bytes, fmt};
     const bool cached_buf = is_cached_buffer(u.buffer);
     if (cached_buf) {
         if (auto cit = g_cached_bviews.find(key); cit != g_cached_bviews.end()) {

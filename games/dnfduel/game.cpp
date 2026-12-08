@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cctype>
@@ -19,6 +20,7 @@
 
 #include <nx/game.h>
 #include <nx/runtime.h>
+#include "platform.h"
 
 namespace fs = std::filesystem;
 
@@ -34,6 +36,10 @@ namespace {
 
 void zero_stub(CPU& c) { c.x[0] = 0; }
 void noop_stub(CPU&) {}
+extern "C" void dnf_spin_sleep_us() {
+    struct timespec ts{0, 500'000};
+    nanosleep(&ts, nullptr);
+}
 
 // ---- POSIX stdio / fd / dir bridge for Switch mount paths ("rom:/...", "save:/...") ----
 constexpr uint64_t kFileTagBase = 0x4600000000ull;
@@ -716,6 +722,111 @@ void game::after_init() {
     setenv("NX_GPU_TIME_FEED", "1", 0);
     setenv("NX_TRACE_FS", "1", 0);
 #endif
+    {
+        auto load_virtual_ini = [](const char* host_name, const char* const* guest_paths, size_t count) -> bool {
+            const std::string ini_path = plat::data_root() + "/" + host_name;
+            FILE* f = plat::fopen_utf8(ini_path, "rb");
+            if (!f) return false;
+            std::string ini_data;
+            char buf[4096];
+            size_t n;
+            while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) ini_data.append(buf, n);
+            std::fclose(f);
+            if (ini_data.empty()) return false;
+            for (size_t i = 0; i < count; ++i) add_virtual_file(guest_paths[i], ini_data);
+            log("dnfduel: loaded custom %s override (%zu bytes)", host_name, ini_data.size());
+            return true;
+        };
+        static const char* const kEnginePaths[] = {
+            "red/saved/config/switch/engine.ini",
+            "red/config/userengine.ini",
+            "red/platforms/switch/config/switchengine.ini",
+        };
+        static const char* const kGusPaths[] = {
+            "red/saved/config/switch/gameusersettings.ini",
+            "red/config/usergameusersettings.ini",
+            "red/platforms/switch/config/switchgameusersettings.ini",
+        };
+        static const char* const kDpPaths[] = {
+            "red/saved/config/switch/deviceprofiles.ini",
+            "red/config/userdeviceprofiles.ini",
+        };
+        static const char* const kScalabilityPaths[] = {
+            "red/saved/config/switch/scalability.ini",
+            "red/config/userscalability.ini",
+            "red/platforms/switch/config/switchscalability.ini",
+        };
+        const bool has_engine = load_virtual_ini("Engine.ini", kEnginePaths, std::size(kEnginePaths));
+        const bool has_gus = load_virtual_ini("GameUserSettings.ini", kGusPaths, std::size(kGusPaths));
+        const bool has_dp = load_virtual_ini("DeviceProfiles.ini", kDpPaths, std::size(kDpPaths));
+        load_virtual_ini("Scalability.ini", kScalabilityPaths, std::size(kScalabilityPaths));
+
+        const char* perf_env = std::getenv("NX_UE4_PERF");
+        const char* gfx_env = std::getenv("GRAPHICS");
+        const bool perf_off = (perf_env && perf_env[0] == '0') || (gfx_env && std::strcmp(gfx_env, "high") == 0);
+        if (!perf_off) {
+            const bool is_medium = (gfx_env && std::strcmp(gfx_env, "medium") == 0);
+            const char* body = is_medium
+                ? "r.AmbientOcclusionLevels=0\nr.MotionBlurQuality=0\nr.DepthOfFieldQuality=0\nr.BloomQuality=1\n"
+                  "r.LensFlareQuality=0\nr.Shadow.MaxResolution=512\nr.Shadow.CSM.MaxCascades=1\n"
+                  "r.ShadowQuality=1\nr.ScreenPercentage=90\n"
+                : "r.ShadowQuality=0\nr.Shadow.CSM.MaxCascades=0\nr.AmbientOcclusionLevels=0\n"
+                  "r.MotionBlurQuality=0\nr.DepthOfFieldQuality=0\nr.PostProcessAAQuality=0\n"
+                  "r.BloomQuality=0\nr.LensFlareQuality=0\nr.Fog=0\nr.DetailMode=0\n"
+                  "r.ViewDistanceScale=0.6\nr.SkeletalMeshLODBias=1\nr.ParticleLODBias=2\n"
+                  "r.EmitterSpawnRateScale=0.5\nr.TranslucencyLightingVolumeDim=16\n"
+                  "r.RefractionQuality=0\nr.SSR.Quality=0\nr.SeparateTranslucency=0\n"
+                  "r.ScreenPercentage=85\n";
+            if (!has_engine) {
+                std::string engine_ini;
+                if (!is_medium) {
+                    engine_ini += "[/Script/Engine.RendererSettings]\nr.DefaultFeature.Bloom=False\n"
+                                  "r.DefaultFeature.AmbientOcclusion=False\nr.DefaultFeature.MotionBlur=False\n"
+                                  "r.DefaultFeature.AntiAliasing=0\n\n";
+                }
+                engine_ini += "[SystemSettings]\n";
+                engine_ini += body;
+                engine_ini += "\n[ConsoleVariables]\n";
+                engine_ini += body;
+                for (const char* p : kEnginePaths) add_virtual_file(p, engine_ini);
+            }
+            if (!has_gus) {
+                const char* gus_ini = is_medium
+                    ? "[ScalabilityGroups]\nsg.ResolutionQuality=90.000000\nsg.ViewDistanceQuality=1\n"
+                      "sg.AntiAliasingQuality=1\nsg.ShadowQuality=1\nsg.PostProcessQuality=1\n"
+                      "sg.TextureQuality=2\nsg.EffectsQuality=1\nsg.FoliageQuality=1\nsg.ShadingQuality=1\n"
+                    : "[ScalabilityGroups]\nsg.ResolutionQuality=85.000000\nsg.ViewDistanceQuality=0\n"
+                      "sg.AntiAliasingQuality=0\nsg.ShadowQuality=0\nsg.PostProcessQuality=0\n"
+                      "sg.TextureQuality=2\nsg.EffectsQuality=0\nsg.FoliageQuality=0\nsg.ShadingQuality=0\n";
+                for (const char* p : kGusPaths) add_virtual_file(p, gus_ini);
+            }
+            if (!has_dp) {
+                std::string dp_cvars;
+                const char* start = body;
+                while (*start) {
+                    const char* nl = std::strchr(start, '\n');
+                    size_t len = nl ? size_t(nl - start) : std::strlen(start);
+                    if (len > 0) {
+                        dp_cvars += "+CVars=";
+                        dp_cvars.append(start, len);
+                        dp_cvars.push_back('\n');
+                    }
+                    if (!nl) break;
+                    start = nl + 1;
+                }
+                std::string dp_ini;
+                for (const char* hdr : {"[Switch DeviceProfile]\n", "[Switch_Handheld DeviceProfile]\n",
+                                        "[Switch_Console DeviceProfile]\n", "[SwitchHandheld DeviceProfile]\n",
+                                        "[SwitchConsole DeviceProfile]\n"}) {
+                    dp_ini += hdr;
+                    dp_ini += dp_cvars;
+                    dp_ini.push_back('\n');
+                }
+                for (const char* p : kDpPaths) add_virtual_file(p, dp_ini);
+            }
+            log("dnfduel: applied built-in UE4 %s preset", is_medium ? "medium" : "low");
+        }
+    }
     auto hook_sdk = [&](const char* name, HleFn fn) -> uint64_t {
         uint64_t addr = find_symbol(name);
         if (!addr) return 0;
@@ -855,6 +966,40 @@ void game::after_init() {
         log("dnfduel: hooked main+c3601c -> %llx, main+f0fa48 -> %llx, main+c6a8e8 -> %llx",
             (unsigned long long)g_real_open_async_read, (unsigned long long)g_real_bulk_req,
             (unsigned long long)g_real_pak_read_req);
+
+        // 3b. Mitigate UE4 background worker busy-spin at main+19f92c8 (32% total CPU on idle poll).
+        // Keep fast-path queue checks in registers and only nanosleep(500 us) when all queues & exit flag are idle.
+        if (!(std::getenv("NX_NO_SPIN_FIX") && std::getenv("NX_NO_SPIN_FIX")[0] == '1')) {
+            const uint64_t site = main_mod->base + 0x19f92c8ull;
+            const uint32_t expected[4] = {0xf9406668u, 0xb50000e8u, 0xf9407268u, 0xb5000428u};
+            void* cave = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (cave != MAP_FAILED) {
+                auto* w = static_cast<uint32_t*>(cave);
+                w[0] = 0xf9406668u; w[1] = 0xb50004e8u; w[2] = 0xf9407268u; w[3] = 0xb5000528u;
+                w[4] = 0xb9400a68u; w[5] = 0x7100091fu; w[6] = 0x54000540u; w[7] = 0xd10483ffu;
+                w[8] = 0xa90007e0u; w[9] = 0xa9010fe2u; w[10] = 0xa90217e4u; w[11] = 0xa9031fe6u;
+                w[12] = 0xa90427e8u; w[13] = 0xa9052feau; w[14] = 0xa90637ecu; w[15] = 0xa9073feeu;
+                w[16] = 0xa90847f0u; w[17] = 0xa9097bfdu; w[18] = 0xad0507e0u; w[19] = 0xad060fe2u;
+                w[20] = 0xad0717e4u; w[21] = 0xad081fe6u; w[22] = 0x580003d0u; w[23] = 0xd63f0200u;
+                w[24] = 0xad4507e0u; w[25] = 0xad460fe2u; w[26] = 0xad4717e4u; w[27] = 0xad481fe6u;
+                w[28] = 0xa94007e0u; w[29] = 0xa9410fe2u; w[30] = 0xa94217e4u; w[31] = 0xa9431fe6u;
+                w[32] = 0xa94427e8u; w[33] = 0xa9452feau; w[34] = 0xa94637ecu; w[35] = 0xa9473feeu;
+                w[36] = 0xa94847f0u; w[37] = 0xa9497bfdu; w[38] = 0x910483ffu; w[39] = 0x17ffffd9u;
+                w[40] = 0x58000050u; w[41] = 0xd61f0200u;
+                *reinterpret_cast<uint64_t*>(w + 42) = main_mod->base + 0x19f92e8ull;
+                w[44] = 0x58000050u; w[45] = 0xd61f0200u;
+                *reinterpret_cast<uint64_t*>(w + 46) = main_mod->base + 0x19f9358ull;
+                w[48] = 0x58000050u; w[49] = 0xd61f0200u;
+                *reinterpret_cast<uint64_t*>(w + 50) = main_mod->base + 0x19f9438ull;
+                *reinterpret_cast<uint64_t*>(w + 52) = reinterpret_cast<uint64_t>(&dnf_spin_sleep_us);
+                if (install_tramp(site, expected, cave, 256)) {
+                    log("dnfduel: patched busy-spin wait at main+19f92c8 -> %p", cave);
+                } else {
+                    munmap(cave, 4096);
+                    log("dnfduel: main+19f92c8 signature mismatch");
+                }
+            }
+        }
 
         // 4. Unblock FSwitchMediaPlayer::Open (main+1962878) when movies cannot open: signal MediaOpened ->
         // PlaybackEndReached on TickFetch (main+1700f08) so UE4 transitions past pre-rendered intro movies.

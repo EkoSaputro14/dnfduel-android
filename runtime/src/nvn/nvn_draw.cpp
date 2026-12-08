@@ -19,6 +19,8 @@
 
 namespace nx::nvn {
 
+uint64_t hash_memory(const uint8_t* p, uint64_t size);  // nvn_sampler.cpp
+
 using namespace nx::vk;
 
 // The replay state shared with nvn_draw_trace.cpp (nvn_draw_state.h).
@@ -66,6 +68,27 @@ GpuImage* g_pass_images[9];  // their images (8: depth), resolved once per pass 
 uint32_t g_pass_written = 0;  // targets the open pass's draws wrote: bit c colour c, bit 8 depth
 uint64_t g_pass_draws = 0;    // draws in the open pass (NX_EXP_RP split)
 uint64_t g_pass_ends[8];  // passes ended, by draw_end_rendering reason
+uint64_t g_lut_cache_hits = 0, g_lut_cache_misses = 0, g_lut_cache_saved = 0;
+
+struct LutCacheEntry {
+    VkImage image = VK_NULL_HANDLE;
+    uint64_t target_write_seq = 0;
+    uint64_t sig = 0;
+    uint64_t lru = 0;
+};
+LutCacheEntry g_lut_cache[4];
+uint64_t g_lut_lru = 0;
+
+inline void lut_mix(uint64_t& h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+}
+
+inline uint64_t lut_hash_bytes(const void* ptr, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(ptr);
+    uint64_t h = len >= 8 ? nx::nvn::hash_memory(p, len) : 0xcbf29ce484222325ull;
+    for (size_t k = (len & ~size_t(7)); k < len; k++) h = (h ^ p[k]) * 0x100000001b3ull;
+    return h;
+}
 uint64_t g_submit_ns = 0;  // when the submit being replayed started
 VkExtent2D g_pass_extent{};
 
@@ -213,6 +236,7 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t) {
         if (img->layout == VK_IMAGE_LAYOUT_UNDEFINED && !load_undefined) fresh |= 1u << k;
         transition(cb, *img, VK_IMAGE_LAYOUT_GENERAL);  // rendered images stay GENERAL (sampled while rendered)
         img->rendered = true;
+        bump_image_write(img);
         uint32_t level = std::min<uint32_t>(t.views.level[k], img->levels - 1);
         formats[k] = view_format(*img, t.views.format[k]);
         g_pass_color_formats[k] = formats[k];
@@ -241,6 +265,7 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t) {
         if (dimg->layout == VK_IMAGE_LAYOUT_UNDEFINED && !load_undefined) fresh |= 1u << 8;
         transition(cb, *dimg, VK_IMAGE_LAYOUT_GENERAL);
         dimg->rendered = true;
+        bump_image_write(dimg);
         uint32_t level = std::min<uint32_t>(t.views.level[8], dimg->levels - 1);
         depth.imageView = attachment_view(*dimg, level, t.views.layer[8]);
         depth.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -627,6 +652,103 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                         (unsigned long long)t.colors[0], c0->width, c0->height, c0->depth, n, base_z,
                         vs->hash.c_str(), fs ? fs->hash.c_str() : "-");
                 }
+                static const bool no_lut_cache =
+                    std::getenv("NX_NO_LUT_CACHE") && std::getenv("NX_NO_LUT_CACHE")[0] == '1';
+                bool can_cache = !no_lut_cache && c0->rendered && !clears_pending_image(c0) && !pass_wrote(c0) && n > 1;
+                uint64_t sig = 0xcbf29ce484222325ull;
+                if (can_cache) {
+                    lut_mix(sig, reinterpret_cast<uint64_t>(c0->image));
+                    lut_mix(sig, (uint64_t(level) << 48) | (uint64_t(base_z) << 32) | (uint64_t(n) << 16) |
+                                     (uint64_t(mode) << 1) | (indexed ? 1ull : 0ull));
+                    lut_mix(sig, (uint64_t(uint32_t(c.i[0])) << 32) | uint32_t(c.i[1]));
+                    lut_mix(sig, (uint64_t(uint32_t(c.i[2])) << 32) | uint32_t(c.i[3]));
+                    lut_mix(sig, reinterpret_cast<uint64_t>(vs));
+                    lut_mix(sig, reinterpret_cast<uint64_t>(fs));
+                    lut_mix(sig, lut_hash_bytes(g_state.viewport, sizeof(g_state.viewport)));
+                    lut_mix(sig, lut_hash_bytes(g_state.scissor, sizeof(g_state.scissor)));
+                    lut_mix(sig, (g_state.has_viewport ? 1ull : 0ull) | (g_state.has_scissor ? 2ull : 0ull) |
+                                     (g_state.color.blend_enable[0] ? 4ull : 0ull) |
+                                     (uint64_t(g_state.mask.mask[0]) << 8));
+                    lut_mix(sig, lut_hash_bytes(&g_state.blend[0], sizeof(g_state.blend[0])));
+                    for (int st : {0, 1}) {
+                        for (int k = 0; k < 16 && can_cache; k++)
+                            if (g_state.storage[st][k].address) can_cache = false;
+                        for (int k = 0; k < 18 && can_cache; k++) {
+                            const Range& r = g_state.uniforms[st][k];
+                            if (!r.address || !r.size) continue;
+                            const uint8_t* ub = guest_bytes(r.address);
+                            if (!ub || written_overlaps(ub, r.size) || frame_write_back_pending(ub, r.size)) {
+                                can_cache = false;
+                                break;
+                            }
+                            lut_mix(sig, (uint64_t(st) << 40) | (uint64_t(k) << 32) | r.size);
+                            lut_mix(sig, lut_hash_bytes(ub, size_t(r.size)));
+                        }
+                    }
+                    if (can_cache && !g_state.attribs.empty()) {
+                        uint32_t vb_mask = 0;
+                        for (const VertexAttrib& a : g_state.attribs) {
+                            lut_mix(sig, lut_hash_bytes(&a, sizeof(a)));
+                            if (a.stream < g_state.streams.size()) {
+                                lut_mix(sig, lut_hash_bytes(&g_state.streams[a.stream], sizeof(VertexStream)));
+                                vb_mask |= 1u << std::min<uint32_t>(a.stream, 15);
+                            }
+                        }
+                        for (uint32_t s = 0; s < 16 && can_cache; s++) {
+                            if (!(vb_mask & (1u << s))) continue;
+                            const Range& vb = g_state.vertex_buffers[s];
+                            if (!vb.address || !vb.size) continue;
+                            const uint8_t* vp = guest_bytes(vb.address);
+                            size_t chk = std::min<size_t>(size_t(vb.size), 256);
+                            if (!vp || written_overlaps(vp, vb.size) || frame_write_back_pending(vp, vb.size)) {
+                                can_cache = false;
+                                break;
+                            }
+                            lut_mix(sig, (uint64_t(s) << 32) | vb.size);
+                            lut_mix(sig, lut_hash_bytes(vp, chk));
+                        }
+                    }
+                    if (can_cache && indexed && c.a[0]) {
+                        uint64_t ib_bytes = uint64_t(uint32_t(c.i[0])) * index_size(c.mask);
+                        const uint8_t* ip = ib_bytes <= 256 ? guest_bytes(c.a[0]) : nullptr;
+                        if (!ip || written_overlaps(ip, ib_bytes) || frame_write_back_pending(ip, ib_bytes))
+                            can_cache = false;
+                        else
+                            lut_mix(sig, lut_hash_bytes(ip, size_t(ib_bytes)));
+                    }
+                    if (can_cache) {
+                        uint32_t gflags = gather_textures(*shaders);
+                        if (gflags & (kNeedBreak | kSampledPending)) can_cache = false;
+                        if (can_cache) {
+                            lut_mix(sig, g_textures.resolved.size());
+                            for (const ResolvedTexture& rt : g_textures.resolved) {
+                                if (!rt.texture) {
+                                    lut_mix(sig, reinterpret_cast<uint64_t>(rt.vk_sampler));
+                                    continue;
+                                }
+                                GpuImage* si = image_of(rt.texture);
+                                if (!si || pass_wrote(si) || clears_pending_image(si)) {
+                                    can_cache = false;
+                                    break;
+                                }
+                                lut_mix(sig, reinterpret_cast<uint64_t>(si->image));
+                                lut_mix(sig, si->write_seq);
+                                lut_mix(sig, reinterpret_cast<uint64_t>(rt.vk_sampler));
+                                lut_mix(sig, lut_hash_bytes(&rt.view, sizeof(rt.view)));
+                            }
+                        }
+                    }
+                }
+                if (can_cache) {
+                    for (LutCacheEntry& e : g_lut_cache) {
+                        if (e.image == c0->image && e.target_write_seq == c0->write_seq && e.sig == sig) {
+                            e.lru = ++g_lut_lru;
+                            g_lut_cache_hits++;
+                            g_lut_cache_saved += n;
+                            return false;
+                        }
+                    }
+                }
                 bool any = false;
                 for (uint32_t s = 0; s < n; s++) {
                     Targets ts = t;
@@ -637,6 +759,17 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                     any |= draw(cb, ts, mode, indexed, cs);
                 }
                 g_slice_z_override = -1;
+                if (any) {
+                    g_lut_cache_misses++;
+                    if (can_cache && c0->rendered) {
+                        LutCacheEntry* dst = &g_lut_cache[0];
+                        for (LutCacheEntry& e : g_lut_cache) {
+                            if (e.image == c0->image) { dst = &e; break; }
+                            if (e.lru < dst->lru) dst = &e;
+                        }
+                        *dst = {c0->image, c0->write_seq, sig, ++g_lut_lru};
+                    }
+                }
                 return any;
             }
         }
@@ -1189,6 +1322,12 @@ uint64_t recorded_draws();
 
 void draw_log_stats() {
     if (g_vertex_barriers) log("nvn passes: %llu vertex-read barriers (G4)", (unsigned long long)g_vertex_barriers);
+    if (g_lut_cache_hits + g_lut_cache_misses) {
+        log("nvn: 3D LUT cache: %llu hits (%llu slice passes saved), %llu misses",
+            (unsigned long long)g_lut_cache_hits, (unsigned long long)g_lut_cache_saved,
+            (unsigned long long)g_lut_cache_misses);
+        g_lut_cache_hits = g_lut_cache_misses = g_lut_cache_saved = 0;
+    }
     dedup_log();
     cache_log();
     render_pass_log();

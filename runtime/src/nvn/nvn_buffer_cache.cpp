@@ -64,10 +64,11 @@ struct Seen {
 std::unordered_map<const uint8_t*, Seen> g_seen;
 
 struct Entry {
-    uint64_t size = 0, padded = 0, hash = 0;
+    uint64_t size = 0, padded = 0, hash = 0, sample_hash = 0;
     uint32_t block = 0;
     uint64_t offset = 0;
     uint32_t size_class = 0;  // the allocation: one slot of that class
+    uint32_t stable_hits = 0;
     uint64_t serial = 0;             // the last submit that bound it (frees wait for it to retire)
     uint64_t seen = 0;               // g_submits then (copies unbound for kStaleSubmits are freed)
 };
@@ -85,8 +86,21 @@ uint64_t g_budget = 0;
 
 struct {
     uint64_t hits = 0, hit_bytes = 0, misses = 0, miss_bytes = 0, hash_ns = 0, full = 0, evicted = 0, wrong = 0;
+    uint64_t sampled_hits = 0, sampled_saved_bytes = 0;
     uint64_t unstable = 0;  // asked for, not stable yet: copied into the ring
 } g_stats_cache;
+
+uint64_t sample_hash_buf(const uint8_t* p, uint64_t size) {
+    uint64_t h = hash_memory(p, 512);
+    const uint64_t mid = ((size / 2) > 256 ? (size / 2 - 256) : 0) & ~7ull;
+    const uint64_t tail = (size - 512) & ~7ull;
+    h ^= hash_memory(p + mid, 512) * 0x9e3779b97f4a7c15ull;
+    h ^= hash_memory(p + tail, 512) * 0xbf58476d1ce4e5b9ull;
+    for (uint64_t off = 4096; off + 64 <= tail; off += 8192)
+        h = (h ^ hash_memory(p + off, 64)) * 0x94d049bb133111ebull;
+    for (uint64_t k = size & ~7ull; k < size; k++) h = (h ^ p[k]) * 0x100000001B3ull;
+    return h;
+}
 
 bool on() {
     static const bool v = [] {
@@ -203,10 +217,22 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
         return h;
     };
     const uint64_t serial = frame_recording_serial();
+    static const bool force_full_hash =
+        std::getenv("NX_BUFFER_CACHE_FULL_HASH") && std::getenv("NX_BUFFER_CACHE_FULL_HASH")[0] == '1';
+    const bool can_sample = (g_upload_kind == kUploadVertex || g_upload_kind == kUploadIndex);
     auto it = g_entries.find(p);
     if (it != g_entries.end()) {
         Entry& e = it->second;
         if (e.size == size && e.padded == padded) {
+            if (!force_full_hash && can_sample && size >= 16384 && e.stable_hits >= 16 && (e.stable_hits & 63) != 0 &&
+                e.sample_hash != 0 && sample_hash_buf(p, size) == e.sample_hash) {
+                e.stable_hits++;
+                e.serial = std::max(e.serial, serial), e.seen = g_submits;
+                g_stats_cache.hits++, g_stats_cache.hit_bytes += padded;
+                g_stats_cache.sampled_hits++, g_stats_cache.sampled_saved_bytes += size;
+                out = {g_blocks[e.block].buffer, e.offset, g_blocks[e.block].ptr + e.offset};
+                return true;
+            }
             const uint64_t h = hash_buf();
             if (e.hash == h) {
                 // NX_BUFFER_CACHE_VERIFY=1: every hit compared with the guest bytes (slow: the copy is uncached memory).
@@ -217,6 +243,8 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
                                          (unsigned long long)size, (const void*)p);
                     g_stats_cache.wrong++;
                 }
+                e.stable_hits++;
+                if (can_sample && size >= 16384 && e.sample_hash == 0) e.sample_hash = sample_hash_buf(p, size);
                 e.serial = std::max(e.serial, serial), e.seen = g_submits;
                 g_stats_cache.hits++, g_stats_cache.hit_bytes += padded;
                 out = {g_blocks[e.block].buffer, e.offset, g_blocks[e.block].ptr + e.offset};
@@ -264,7 +292,8 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
     frame_guest_read(p, size, kReadCache);
     std::memcpy(dst, p, size);
     if (padded > size) std::memset(dst + size, 0, padded - size);
-    g_entries[p] = {size, padded, h, slot.block, slot.offset, c, serial, g_submits};
+    const uint64_t sh = (can_sample && size >= 16384) ? sample_hash_buf(p, size) : 0;
+    g_entries[p] = {size, padded, h, sh, slot.block, slot.offset, c, 0, serial, g_submits};
     g_stats_cache.misses++, g_stats_cache.miss_bytes += padded;
     out = {g_blocks[slot.block].buffer, slot.offset, dst};
     return true;
@@ -273,9 +302,10 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
 void cache_log() {
     auto& s = g_stats_cache;
     if (s.hits + s.misses + s.full + s.unstable)
-        log("nvn: buffer cache: %llu hits (%.1f MB not copied), %llu copies (%.1f MB), %llu not stable, %llu full, "
-            "%llu evicted; hashing %.1f ms; %zu copies kept in %.1f of %zu MB%s",
-            (unsigned long long)s.hits, double(s.hit_bytes) / 1e6, (unsigned long long)s.misses,
+        log("nvn: buffer cache: %llu hits (%.1f MB not copied; %llu sampled %.1f MB skipped), %llu copies (%.1f MB), "
+            "%llu not stable, %llu full, %llu evicted; hashing %.1f ms; %zu copies kept in %.1f of %zu MB%s",
+            (unsigned long long)s.hits, double(s.hit_bytes) / 1e6, (unsigned long long)s.sampled_hits,
+            double(s.sampled_saved_bytes) / 1e6, (unsigned long long)s.misses,
             double(s.miss_bytes) / 1e6, (unsigned long long)s.unstable, (unsigned long long)s.full,
             (unsigned long long)s.evicted,
             double(s.hash_ns) / 1e6, g_entries.size(), double(g_used) / 1e6, size_t(g_blocks.size() * kBlock >> 20),

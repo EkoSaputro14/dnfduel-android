@@ -356,7 +356,7 @@ public class Launcher extends Activity {
         options.add(new Option("NX_DISABLE_BLOOM", "Bloom (experimental)", "Bloom (experimental)",
                 new String[] {"0", "1"},
                 new String[] {"Activado (normal)", "Desactivado"},
-                new String[] {"On (normal)", "Off"}, 1));
+                new String[] {"On (normal)", "Off"}, 0));
         options.add(new Option("NX_SHOW_FPS", "Contador de FPS", "FPS counter", new String[] {"0", "1"},
                 new String[] {"Desactivado", "Activado"}, new String[] {"Off", "On"}, 0));
         options.add(new Option("NX_TOUCH_SHOW", "Controles táctiles", "On-screen controls", new String[] {"1", "0"},

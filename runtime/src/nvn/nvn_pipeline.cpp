@@ -965,6 +965,7 @@ void apply_texel_writes(VkCommandBuffer cb, Texture& t, GpuImage& img) {
     }
     if (writes.empty()) return;
     img.texels = true;
+    bump_image_write(&img);
     VkImageLayout back = img.layout;
     transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     bool is3d = img.view_type == VK_IMAGE_VIEW_TYPE_3D;
@@ -1138,6 +1139,7 @@ GpuImage* ensure_contents(VkCommandBuffer cb, uint64_t texture) {
         if (!t->has_writes.load(std::memory_order_acquire)) {
             clear_image(cb, *img, magenta);
             img->uploaded = true;
+            bump_image_write(img);
             upload = false;
         }
     }
@@ -1240,6 +1242,7 @@ VkImageView storage_view(VkCommandBuffer cb, uint64_t texture, const ImageShape&
     if (img && img->storage) {
         transition(cb, *img, VK_IMAGE_LAYOUT_GENERAL);
         img->rendered = true;  // the shader may write it
+        bump_image_write(img);
         ViewInfo v = view ? *view : ViewInfo{};
         v.levels = 1, v.swizzle = 0;  // storage views: one level, identity
         if (v.format && !storage_format_ok(view_format(*img, v.format))) v.format = 0;

@@ -87,8 +87,11 @@ GpuImage* fill_target(VkCommandBuffer cb, uint64_t texture) {
     Texture* t = get<Texture>(texture);
     GpuImage* img = t ? image_of(texture) : nullptr;
     if (!img) return nullptr;
-    if (!img->uploaded && !img->rendered && !t->dirty && !t->has_writes.load(std::memory_order_acquire))
-        clear_image(cb, *img), img->uploaded = true;
+    if (!img->uploaded && !img->rendered && !t->dirty && !t->has_writes.load(std::memory_order_acquire)) {
+        clear_image(cb, *img);
+        img->uploaded = true;
+        bump_image_write(img);
+    }
     return ensure_contents(cb, texture);
 }
 
@@ -210,6 +213,7 @@ void replay_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
     }
     if (same) general_barrier(cb, *dst);
     dst->rendered = true;  // GPU-written from now on
+    bump_image_write(dst);
 }
 
 void replay_buffer_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
@@ -228,6 +232,7 @@ void replay_buffer_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
         return;
     }
     img->texels = true;
+    bump_image_write(img);
     sampled_layout(cb, *img);
     ++copies;
     if (copies == 1 || copies % 1000 == 0)
@@ -266,6 +271,7 @@ void replay_clear_texture(VkCommandBuffer cb, const Cmd& c, const CmdList& list)
     transition(cb, *img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     p_vkCmdClearColorImage(cb, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &range);
     img->texels = true;
+    bump_image_write(img);
     sampled_layout(cb, *img);
 }
 

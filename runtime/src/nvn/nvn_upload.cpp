@@ -167,6 +167,7 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
     }
     const bool was_uploaded = img.uploaded;
     img.uploaded = true;
+    bump_image_write(&img);
     if (gpu_profile_on()) gpu_profile_mark(cb, "texture uploads");
     if (!t.memory || !t.storage_size) return;
     frame_guest_read(reinterpret_cast<const uint8_t*>(t.memory), t.storage_size, kReadTexture);  // deferred write-backs first

@@ -27,13 +27,19 @@ struct Entry {
     uint64_t size = 0, padded = 0;
     Upload upload;
 };
-// By host address; several sizes of one address are rare, so the latest one is kept.
-std::map<const uint8_t*, Entry> g_copies;
+// Zero-alloc per-submit open-addressed table (cleared in O(1) via g_generation++), plus a flat list of occupied slots
+// for fast dedup_invalidate(), with an unordered_map overflow fallback only if a submit binds > 4096 distinct ranges.
+constexpr uint32_t kDedupSlots = 8192;
+struct TableSlot {
+    const uint8_t* p = nullptr;
+    uint64_t generation = 0;
+    Entry entry;
+};
+TableSlot g_table[kDedupSlots];
+std::vector<uint32_t> g_used_slots;
+std::unordered_map<const uint8_t*, Entry> g_overflow;
 uint64_t g_saved = 0, g_copied = 0;
 
-// In front of the map (a tree walk per bound buffer of every draw, and most are hits): a slot per address hash with a
-// copy of that address's entry in g_copies. A slot of the current generation always equals the map's entry: both are
-// written together, dedup_invalidate clears the slot of each entry it erases, dedup_reset starts a new generation.
 struct Front {
     const uint8_t* p = nullptr;
     uint64_t generation = 0;
@@ -42,6 +48,56 @@ struct Front {
 Front g_front[1024];
 uint64_t g_generation = 1;
 Front& front_of(const uint8_t* p) { return g_front[(uintptr_t(p) >> 4 ^ uintptr_t(p) >> 14) & 1023]; }
+inline uint32_t table_hash(const uint8_t* p) {
+    uint64_t x = uintptr_t(p) * 0x9E3779B97F4A7C15ull;
+    return uint32_t((x ^ (x >> 32)) & (kDedupSlots - 1));
+}
+const Entry* table_find(const uint8_t* p) {
+    uint32_t idx = table_hash(p);
+    for (uint32_t step = 0; step < 64; step++) {
+        const TableSlot& s = g_table[(idx + step) & (kDedupSlots - 1)];
+        if (s.generation != g_generation) break;
+        if (s.p && s.p == p) return &s.entry;
+    }
+    if (!g_overflow.empty()) {
+        if (auto it = g_overflow.find(p); it != g_overflow.end()) return &it->second;
+    }
+    return nullptr;
+}
+void table_put(const uint8_t* p, const Entry& e) {
+    if (g_used_slots.size() < kDedupSlots / 2) {
+        uint32_t base = table_hash(p);
+        TableSlot* first_tomb = nullptr;
+        for (uint32_t step = 0; step < 64; step++) {
+            uint32_t idx = (base + step) & (kDedupSlots - 1);
+            TableSlot& s = g_table[idx];
+            if (s.generation != g_generation) {
+                if (first_tomb) {
+                    first_tomb->p = p;
+                    first_tomb->entry = e;
+                    return;
+                }
+                s = {p, g_generation, e};
+                g_used_slots.push_back(idx);
+                return;
+            }
+            if (!s.p) {
+                if (!first_tomb) first_tomb = &s;
+                continue;
+            }
+            if (s.p == p) {
+                s.entry = e;
+                return;
+            }
+        }
+        if (first_tomb) {
+            first_tomb->p = p;
+            first_tomb->entry = e;
+            return;
+        }
+    }
+    g_overflow[p] = e;
+}
 
 // NX_UPLOAD_STATS: bytes copied per kind, and of those the bytes equal to the last copy of the same address and size.
 struct KindStats {
@@ -87,10 +143,12 @@ Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t a
     Front& f = front_of(p);
     const Entry* e = nullptr;
     if (!off && f.generation == g_generation && f.p == p) {
-        e = &f.entry;  // the map's entry for p
-    } else if (auto it = off ? g_copies.end() : g_copies.find(p); it != g_copies.end()) {
-        f = {p, g_generation, it->second};
         e = &f.entry;
+    } else if (!off) {
+        if (const Entry* te = table_find(p)) {
+            f = {p, g_generation, *te};
+            e = &f.entry;
+        }
     }
     if (e && e->size == size && e->padded == padded && e->upload.offset % align == 0) {
         g_saved += padded;
@@ -98,33 +156,45 @@ Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t a
     }
     Upload u;
     if (g_upload_kind != kUploadOther && cache_upload(p, size, padded, align, u)) {  // nvn_buffer_cache.cpp
-        g_copies[p] = {size, padded, u};
-        f = {p, g_generation, {size, padded, u}};
+        Entry ne{size, padded, u};
+        table_put(p, ne);
+        f = {p, g_generation, ne};
         return u;
     }
     u = upload_alloc(padded, align);
     std::memcpy(u.ptr, p, size);
     if (padded > size) std::memset(u.ptr + size, 0, padded - size);
     if (upload_stats_on()) count_copy(p, size);
-    g_copies[p] = {size, padded, u};
-    f = {p, g_generation, {size, padded, u}};
+    Entry ne{size, padded, u};
+    table_put(p, ne);
+    f = {p, g_generation, ne};
     g_copied += padded;
     return u;
 }
 
-void dedup_reset() { g_copies.clear(), g_generation++; }
+void dedup_reset() {
+    g_used_slots.clear();
+    if (!g_overflow.empty()) g_overflow.clear();
+    g_generation++;
+}
 
 void dedup_invalidate(const uint8_t* p, uint64_t size) {
-    // Entries starting before p may still reach into it: look back over the few that can.
-    auto it = g_copies.lower_bound(p + size);
-    while (it != g_copies.begin()) {
-        --it;
-        if (it->first + it->second.size <= p) {
-            if (p - it->first > (64ll << 20)) break;  // nothing larger than 64 MB is copied
-            continue;
+    const uint8_t* end = p + size;
+    for (uint32_t idx : g_used_slots) {
+        TableSlot& s = g_table[idx];
+        if (s.generation != g_generation || !s.p) continue;
+        if (s.p < end && s.p + s.entry.size > p) {
+            if (Front& f = front_of(s.p); f.p == s.p) f.generation = 0;
+            s.p = nullptr;  // keep generation intact as tombstone for linear probing
         }
-        if (Front& f = front_of(it->first); f.p == it->first) f.generation = 0;
-        it = g_copies.erase(it);
+    }
+    for (auto it = g_overflow.begin(); it != g_overflow.end();) {
+        if (it->first < end && it->first + it->second.size > p) {
+            if (Front& f = front_of(it->first); f.p == it->first) f.generation = 0;
+            it = g_overflow.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 

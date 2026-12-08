@@ -74,8 +74,12 @@ struct File {
     std::string path;
     const nxi::GameImage::Entry* entry = nullptr;  // a RomFS file of the game image (f is null)
     int mode = 1;
+    std::string mem;
+    bool is_mem = false;
     File(FILE* file, std::string p, int m = 1) : f(file), path(std::move(p)), mode(m) {}
     File(const nxi::GameImage::Entry* e, std::string p, int m = 1) : f(nullptr), path(std::move(p)), entry(e), mode(m) {}
+    File(std::string data, std::string p, int m = 1)
+        : f(nullptr), path(std::move(p)), mode(m), mem(std::move(data)), is_mem(true) {}
     File(const File&) = delete;  // owns the FILE: one instance only
     File& operator=(const File&) = delete;
     ~File() {
@@ -90,7 +94,10 @@ std::map<std::string, std::string> g_virtual;
 std::string virtual_key(const fs::path& p) {
     auto g = p.lexically_normal().generic_u8string();
     std::string s(g.begin(), g.end());
-    for (char& ch : s) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    for (char& ch : s) {
+        if (ch == '\\') ch = '/';
+        else ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    }
     return s;
 }
 
@@ -498,19 +505,12 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
     std::string guest = cstr(c.x[1]);
     fs::path p = resolve(guest);
     int mode = int(c.x[2]);
-    if (const std::string* v = find_virtual(p)) {  // served from memory, through a temporary file
-        FILE* f = std::tmpfile();
-        if (!f) {
-            c.x[0] = kPathNotFound;
-            return;
-        }
-        std::fwrite(v->data(), 1, v->size(), f);
-        std::fflush(f);
+    if (const std::string* v = find_virtual(p)) {  // served directly from memory (no temp files on Android)
         uint64_t h = g_next++;
-        g_files[h] = std::make_shared<File>(f, guest);
+        g_files[h] = std::make_shared<File>(*v, guest, mode);
         st<uint64_t>(c.x[0], h);
         note_open("OpenFile", guest, "virtual");
-        if (trace_fs()) log("fs: OpenFile(%s) -> virtual, %zu bytes", guest.c_str(), v->size());
+        log("fs: OpenFile(%s) -> virtual (%zu bytes)", guest.c_str(), v->size());
         c.x[0] = kOk;
         return;
     }
@@ -581,6 +581,11 @@ void GetFileSize(CPU& c) {  // (s64* out, FileHandle)
         c.x[0] = kTargetNotFound;
         return;
     }
+    if (file->is_mem) {
+        st<int64_t>(c.x[0], int64_t(file->mem.size()));
+        c.x[0] = kOk;
+        return;
+    }
     if (file->entry) {
         st<int64_t>(c.x[0], int64_t(file->entry->size));
         c.x[0] = kOk;
@@ -597,6 +602,12 @@ void GetFileSize(CPU& c) {  // (s64* out, FileHandle)
 }
 
 uint64_t read_at(const File& file, int64_t off, uint64_t buf, uint64_t size) {
+    if (file.is_mem) {
+        if (off < 0 || uint64_t(off) >= file.mem.size() || !size) return 0;
+        uint64_t n = std::min<uint64_t>(size, file.mem.size() - uint64_t(off));
+        std::memcpy(reinterpret_cast<void*>(buf), file.mem.data() + off, size_t(n));
+        return n;
+    }
     uint64_t t0 = plat::monotonic_ns();
     uint64_t n = file.entry ? game_image()->read(*file.entry, uint64_t(off), reinterpret_cast<void*>(buf), size)
                             : plat::read_at(file.f, off, reinterpret_cast<void*>(buf), size);

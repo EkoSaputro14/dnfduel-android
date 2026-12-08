@@ -26,6 +26,7 @@ namespace nx::nvn {
 // Write-backs per log window (written_log): count, bytes compared, 8-byte words changed, host ns.
 std::atomic<uint64_t> g_wb_count{0}, g_wb_bytes{0}, g_wb_changed{0}, g_wb_ns{0};
 uint64_t frame_recording_serial();  // nvn_frames.cpp: the serial the submit being recorded will get
+uint64_t hash_memory(const uint8_t* p, uint64_t size);  // nvn_sampler.cpp
 }  // namespace nx::nvn
 
 namespace nx::nvn::replay {
@@ -452,12 +453,24 @@ bool written_indirect(VkCommandBuffer cb, const uint8_t* p) {
 }
 
 struct FetchedCache {
-    uint64_t serial = 0, gen = 0;
+    uint64_t serial = 0, gen = 0, sig = 0;
     const uint8_t* p = nullptr;
     uint32_t count = 0, isz = 0, mn = 0, mx = 0;
 };
-constexpr uint32_t kFetchedSlots = 512;
+constexpr uint32_t kFetchedSlots = 1024;
 static FetchedCache g_fetched_cache[kFetchedSlots];
+
+static uint64_t fetched_index_sig(const uint8_t* p, uint64_t bytes) {
+    uint64_t h = hash_memory(p, 64);
+    const uint64_t mid = (bytes / 2 - 32) & ~7ull;
+    const uint64_t tail = (bytes - 64) & ~7ull;
+    h ^= hash_memory(p + mid, 64) * 0x9E3779B97F4A7C15ull;
+    h ^= hash_memory(p + tail, 64) * 0xBF58476D1CE4E5B9ull;
+    for (uint64_t off = 4096; off + 32 <= tail; off += 4096)
+        h = (h ^ hash_memory(p + off, 32)) * 0x94D049BB133111EBull;
+    for (uint64_t k = bytes & ~7ull; k < bytes; k++) h = (h ^ p[k]) * 0x100000001B3ull;
+    return h;
+}
 
 // The vertices [lo, hi] and the last instance a draw fetches; false when unknown (no count, no indices).
 static bool fetched_range(bool indexed, const Cmd& c, uint64_t& lo, uint64_t& hi, uint64_t& inst_lo, uint64_t& inst_hi) {
@@ -468,11 +481,16 @@ static bool fetched_range(bool indexed, const Cmd& c, uint64_t& lo, uint64_t& hi
         if (!p) return false;
         const uint32_t isz = index_size(c.mask);
         const uint64_t serial = frame_recording_serial();
-        const bool can_cache = !written_overlaps(p, uint64_t(count) * isz);
+        const uint64_t bytes = uint64_t(count) * isz;
+        static const bool no_fetched_cache =
+            std::getenv("NX_NO_FETCHED_CACHE") && std::getenv("NX_NO_FETCHED_CACHE")[0] == '1';
+        const bool can_cache = !no_fetched_cache && !written_overlaps(p, bytes);
         FetchedCache& fc = g_fetched_cache[((uintptr_t(p) >> 4) ^ count ^ (isz << 20)) & (kFetchedSlots - 1)];
+        const bool cross_submit = can_cache && bytes >= 256;
+        const uint64_t sig = cross_submit ? fetched_index_sig(p, bytes) : 0;
         uint32_t mn = UINT32_MAX, mx = 0;
-        if (can_cache && fc.serial == serial && fc.gen == g_fetched_gen && fc.p == p && fc.count == count &&
-            fc.isz == isz) {
+        if (can_cache && fc.gen == g_fetched_gen && fc.p == p && fc.count == count && fc.isz == isz &&
+            (cross_submit ? fc.sig == sig : fc.serial == serial)) {
             mn = fc.mn, mx = fc.mx;
         } else {
             if (isz == 2) {
@@ -499,7 +517,7 @@ static bool fetched_range(bool indexed, const Cmd& c, uint64_t& lo, uint64_t& hi
                     mx = v > mx ? v : mx;
                 }
             }
-            if (can_cache) fc = {serial, g_fetched_gen, p, count, isz, mn, mx};
+            if (can_cache) fc = {serial, g_fetched_gen, sig, p, count, isz, mn, mx};
         }
         if (mn == UINT32_MAX || int64_t(mn) + c.i[1] < 0) return false;
         lo = uint64_t(int64_t(mn) + c.i[1]), hi = uint64_t(int64_t(mx) + c.i[1]);

@@ -2,6 +2,7 @@
 // resources, draws). Everything here runs under the GPU lock taken by gpu_submit / gpu_present.
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -38,7 +39,16 @@ struct GpuImage {
     bool uw = false;          // NX_ULTRAWIDE: a widened render target (nvn_ultrawide.cpp)
     bool hud = false;         // NX_HUD_1080: a 1280x720 render target made at 1920x1080 or 1600x900 (hud_1080_texture)
     bool cube_compat = false; // Square 2D_ARRAY with 6n layers may be sampled as a cube map
+    uint64_t write_seq = 0;   // Monotonic sequence bumped whenever contents of this image change on GPU or CPU
 };
+
+inline uint64_t next_image_write_seq() {
+    static std::atomic<uint64_t> seq{0};
+    return seq.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+inline void bump_image_write(GpuImage* img) {
+    if (img) img->write_seq = next_image_write_seq();
+}
 
 // NX_HUD_1080 (nvn_image.cpp): render targets of the handheld screen's size, 1280x720, are made at 3/2 of it,
 // 1920x1080, so the 2D layers drawn into them (a game's HUD, menus and the window) reach the screen at the size their
