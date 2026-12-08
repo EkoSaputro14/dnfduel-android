@@ -783,14 +783,15 @@ void game::after_init() {
             int postprocess = 0;
             int bloom = 0;
             int motion_blur = 0;
-            int mesh_detail = 1;
+            int char_quality = 2;
+            int env_quality = 1;
 
             if (preset == "medium") {
                 shadows = 1; aa = 1; textures = 2; effects = 1; postprocess = 1;
-                bloom = 1; motion_blur = 0; mesh_detail = 2;
+                bloom = 1; motion_blur = 0; char_quality = 2; env_quality = 2;
             } else if (preset == "high") {
                 shadows = 3; aa = 2; textures = 3; effects = 3; postprocess = 2;
-                bloom = 3; motion_blur = 1; mesh_detail = 2;
+                bloom = 3; motion_blur = 1; char_quality = 2; env_quality = 3;
             }
 
             auto env_int = [](const char* name, int cur, int lo, int hi) {
@@ -810,7 +811,8 @@ void game::after_init() {
             postprocess = env_int("NX_GFX_POSTPROCESS", postprocess, 0, 2);
             bloom = env_int("NX_GFX_BLOOM", bloom, 0, 3);
             motion_blur = env_int("NX_GFX_MOTION_BLUR", motion_blur, 0, 1);
-            mesh_detail = env_int("NX_GFX_MESH_DETAIL", mesh_detail, 0, 2);
+            char_quality = env_int("NX_GFX_CHAR_QUALITY", char_quality, 0, 2);
+            env_quality = env_int("NX_GFX_ENV_QUALITY", env_quality, 0, 3);
 
             std::string body;
             char line[128];
@@ -879,15 +881,22 @@ void game::after_init() {
             add_cvar("r.MotionBlurQuality", motion_blur ? 2 : 0);
             add_cvar("r.DepthOfFieldQuality", motion_blur ? 2 : 0);
 
-            // Mesh & Stage Detail (0..2)
+            // Character Quality (3D fighters: 0=Low, 1=Medium, 2=High/HD)
             static const int kSkelBias[] = {1, 0, 0};
-            static const int kDetail[] = {0, 0, 2};
-            static const char* kViewDist[] = {"0.6", "0.8", "1.0"};
-            static const int kSgView[] = {0, 1, 3};
-            static const int kSgFoliage[] = {0, 0, 2};
-            add_cvar("r.SkeletalMeshLODBias", kSkelBias[mesh_detail]);
-            add_cvar("r.DetailMode", kDetail[mesh_detail]);
-            add_cvar_s("r.ViewDistanceScale", kViewDist[mesh_detail]);
+            static const int kMatQual[] = {0, 2, 1};  // UE4 EMaterialQualityLevel: 0=Low, 2=Medium, 1=High
+            static const int kSgShading[] = {0, 1, 3};
+            add_cvar("r.SkeletalMeshLODBias", kSkelBias[char_quality]);
+            add_cvar("r.MaterialQualityLevel", kMatQual[char_quality]);
+
+            // Environment / Stage Detail (0=Very Low, 1=Low, 2=Medium, 3=High)
+            static const int kDetail[] = {0, 0, 1, 2};
+            static const char* kViewDist[] = {"0.4", "0.6", "0.8", "1.0"};
+            static const char* kStaticLod[] = {"2.0", "1.5", "1.0", "1.0"};
+            static const int kSgView[] = {0, 0, 1, 3};
+            static const int kSgFoliage[] = {0, 0, 1, 2};
+            add_cvar("r.DetailMode", kDetail[env_quality]);
+            add_cvar_s("r.ViewDistanceScale", kViewDist[env_quality]);
+            add_cvar_s("r.StaticMeshLODDistanceScale", kStaticLod[env_quality]);
 
             if (!has_engine) {
                 std::string engine_ini = "[/Script/Engine.RendererSettings]\n";
@@ -911,8 +920,8 @@ void game::after_init() {
                     "[ScalabilityGroups]\nsg.ResolutionQuality=%d.000000\nsg.ViewDistanceQuality=%d\n"
                     "sg.AntiAliasingQuality=%d\nsg.ShadowQuality=%d\nsg.PostProcessQuality=%d\n"
                     "sg.TextureQuality=%d\nsg.EffectsQuality=%d\nsg.FoliageQuality=%d\nsg.ShadingQuality=%d\n",
-                    screen_pct, kSgView[mesh_detail], kSgAA[aa], shadows, kSgPp[postprocess],
-                    textures, effects, kSgFoliage[mesh_detail], kSgPp[postprocess]);
+                    screen_pct, kSgView[env_quality], kSgAA[aa], shadows, kSgPp[postprocess],
+                    textures, effects, kSgFoliage[env_quality], kSgShading[char_quality]);
                 for (const char* p : kGusPaths) add_virtual_file(p, gus_ini);
             }
             if (!has_dp) {
@@ -940,9 +949,9 @@ void game::after_init() {
                 }
                 for (const char* p : kDpPaths) add_virtual_file(p, dp_ini);
             }
-            log("dnfduel: UE4 gfx preset=%s scale=%d%% dynres=%d shadow=%d aa=%d tex=%d fx=%d pp=%d bloom=%d blur=%d mesh=%d",
-                preset.c_str(), screen_pct, dyn_res ? 2 : 0, shadows, aa, textures, effects, postprocess,
-                bloom, motion_blur, mesh_detail);
+            log("dnfduel: UE4 gfx preset=%s scale=%d%% dynres=%d char=%d env=%d shadow=%d aa=%d tex=%d fx=%d pp=%d bloom=%d blur=%d",
+                preset.c_str(), screen_pct, dyn_res ? 2 : 0, char_quality, env_quality, shadows, aa, textures,
+                effects, postprocess, bloom, motion_blur);
         }
     }
     auto hook_sdk = [&](const char* name, HleFn fn) -> uint64_t {

@@ -373,6 +373,14 @@ public class Launcher extends Activity {
                 new String[] {"Bajo (HD Rápido)", "Medio (Equilibrado)", "Alto (Completo)", "Personalizado"},
                 new String[] {"Low (Fast HD)", "Medium (Balanced)", "High (Full)", "Custom"}, 0)
                 .section("Calidad gráfica (UE4)", "Graphics Quality (UE4)"));
+        options.add(new Option("NX_GFX_CHAR_QUALITY", "Calidad de personajes (3D)", "Character Quality (3D)",
+                new String[] {"0", "1", "2"},
+                new String[] {"Baja", "Media", "Alta (HD)"},
+                new String[] {"Low", "Medium", "High (HD)"}, 2));
+        options.add(new Option("NX_GFX_ENV_QUALITY", "Calidad de escenario / entorno", "Environment / Stage Quality",
+                new String[] {"0", "1", "2", "3"},
+                new String[] {"Muy baja (Rápida)", "Baja", "Media", "Alta"},
+                new String[] {"Very Low (Fast)", "Low", "Medium", "High"}, 1));
         options.add(new Option("NX_GFX_SHADOWS", "Calidad de sombras", "Shadow Quality",
                 new String[] {"0", "1", "2", "3"},
                 new String[] {"Desactivadas (Rápido)", "Bajas (512)", "Medias (1024)", "Altas (2048)"},
@@ -401,10 +409,6 @@ public class Launcher extends Activity {
                 new String[] {"0", "1"},
                 new String[] {"Desactivado", "Activado"},
                 new String[] {"Off", "On"}, 0));
-        options.add(new Option("NX_GFX_MESH_DETAIL", "Detalle de modelos y escenario", "Mesh & Stage Detail",
-                new String[] {"0", "1", "2"},
-                new String[] {"Bajo", "Medio (Nítido)", "Alto"},
-                new String[] {"Low", "Medium (Sharp)", "High"}, 1));
 
         // Advanced GPU / Vulkan
         options.add(new Option("NX_FSR", "AMD FSR 1 (Upscaler)", "AMD FSR 1 (Upscaler)",
@@ -729,6 +733,8 @@ public class Launcher extends Activity {
         if ("medium".equals(preset)) {
             setOptionValue("NX_GFX_SCREEN_PCT", "100");
             setOptionValue("NX_GFX_DYN_RES", "0");
+            setOptionValue("NX_GFX_CHAR_QUALITY", "2");
+            setOptionValue("NX_GFX_ENV_QUALITY", "2");
             setOptionValue("NX_GFX_SHADOWS", "1");
             setOptionValue("NX_GFX_AA", "1");
             setOptionValue("NX_GFX_TEXTURES", "2");
@@ -736,10 +742,11 @@ public class Launcher extends Activity {
             setOptionValue("NX_GFX_POSTPROCESS", "1");
             setOptionValue("NX_GFX_BLOOM", "1");
             setOptionValue("NX_GFX_MOTION_BLUR", "0");
-            setOptionValue("NX_GFX_MESH_DETAIL", "2");
         } else if ("high".equals(preset)) {
             setOptionValue("NX_GFX_SCREEN_PCT", "100");
             setOptionValue("NX_GFX_DYN_RES", "0");
+            setOptionValue("NX_GFX_CHAR_QUALITY", "2");
+            setOptionValue("NX_GFX_ENV_QUALITY", "3");
             setOptionValue("NX_GFX_SHADOWS", "3");
             setOptionValue("NX_GFX_AA", "2");
             setOptionValue("NX_GFX_TEXTURES", "3");
@@ -747,10 +754,11 @@ public class Launcher extends Activity {
             setOptionValue("NX_GFX_POSTPROCESS", "2");
             setOptionValue("NX_GFX_BLOOM", "3");
             setOptionValue("NX_GFX_MOTION_BLUR", "1");
-            setOptionValue("NX_GFX_MESH_DETAIL", "2");
         } else {
             setOptionValue("NX_GFX_SCREEN_PCT", "100");
             setOptionValue("NX_GFX_DYN_RES", "0");
+            setOptionValue("NX_GFX_CHAR_QUALITY", "2");
+            setOptionValue("NX_GFX_ENV_QUALITY", "1");
             setOptionValue("NX_GFX_SHADOWS", "0");
             setOptionValue("NX_GFX_AA", "0");
             setOptionValue("NX_GFX_TEXTURES", "2");
@@ -758,7 +766,6 @@ public class Launcher extends Activity {
             setOptionValue("NX_GFX_POSTPROCESS", "0");
             setOptionValue("NX_GFX_BLOOM", "0");
             setOptionValue("NX_GFX_MOTION_BLUR", "0");
-            setOptionValue("NX_GFX_MESH_DETAIL", "1");
         }
     }
 
@@ -1342,7 +1349,7 @@ public class Launcher extends Activity {
             config.put("NX_RENDER_RES", "720p");
             config.put("NX_RES", "720p");
         }
-        for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX",
+        for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_GFX_MESH_DETAIL",
                 "NX_INPUT_SCRIPT", "NX_INPUT", "NX_INPUT_RECORD"}) config.remove(k);
         config.put("NX_GFX_PRESET", config.get("GRAPHICS"));
         if (!config.containsKey("NX_SUBMIT_CHUNK_DRAWS")) config.put("NX_SUBMIT_CHUNK_DRAWS", "150");
