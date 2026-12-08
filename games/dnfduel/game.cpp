@@ -762,28 +762,131 @@ void game::after_init() {
         load_virtual_ini("Scalability.ini", kScalabilityPaths, std::size(kScalabilityPaths));
 
         const char* perf_env = std::getenv("NX_UE4_PERF");
-        const char* gfx_env = std::getenv("GRAPHICS");
-        const bool perf_off = (perf_env && perf_env[0] == '0') || (gfx_env && std::strcmp(gfx_env, "high") == 0);
+        const bool perf_off = (perf_env && perf_env[0] == '0');
         if (!perf_off) {
-            const bool is_medium = (gfx_env && std::strcmp(gfx_env, "medium") == 0);
-            const char* body = is_medium
-                ? "r.AmbientOcclusionLevels=0\nr.MotionBlurQuality=0\nr.DepthOfFieldQuality=0\nr.BloomQuality=1\n"
-                  "r.LensFlareQuality=0\nr.Shadow.MaxResolution=512\nr.Shadow.CSM.MaxCascades=1\n"
-                  "r.ShadowQuality=1\nr.ScreenPercentage=90\n"
-                : "r.ShadowQuality=0\nr.Shadow.CSM.MaxCascades=0\nr.AmbientOcclusionLevels=0\n"
-                  "r.MotionBlurQuality=0\nr.DepthOfFieldQuality=0\nr.PostProcessAAQuality=0\n"
-                  "r.BloomQuality=0\nr.LensFlareQuality=0\nr.Fog=0\nr.DetailMode=0\n"
-                  "r.ViewDistanceScale=0.6\nr.SkeletalMeshLODBias=1\nr.ParticleLODBias=2\n"
-                  "r.EmitterSpawnRateScale=0.5\nr.TranslucencyLightingVolumeDim=16\n"
-                  "r.RefractionQuality=0\nr.SSR.Quality=0\nr.SeparateTranslucency=0\n"
-                  "r.ScreenPercentage=85\n";
+            const char* gfx_env = std::getenv("NX_GFX_PRESET");
+            if (!gfx_env || !*gfx_env) gfx_env = std::getenv("GRAPHICS");
+            const std::string preset = (gfx_env && *gfx_env) ? gfx_env : "low";
+
+            int screen_pct = 100;
+            int dyn_res = 0;
+            int shadows = 0;
+            int aa = 0;
+            int textures = 2;
+            int effects = 0;
+            int postprocess = 0;
+            int bloom = 0;
+            int motion_blur = 0;
+            int mesh_detail = 1;
+
+            if (preset == "medium") {
+                shadows = 1; aa = 1; textures = 2; effects = 1; postprocess = 1;
+                bloom = 1; motion_blur = 0; mesh_detail = 2;
+            } else if (preset == "high") {
+                shadows = 3; aa = 2; textures = 3; effects = 3; postprocess = 2;
+                bloom = 3; motion_blur = 1; mesh_detail = 2;
+            }
+
+            auto env_int = [](const char* name, int cur, int lo, int hi) {
+                const char* e = std::getenv(name);
+                if (!e || !*e) return cur;
+                int v = std::atoi(e);
+                if (v < lo) v = lo;
+                if (v > hi) v = hi;
+                return v;
+            };
+            screen_pct = env_int("NX_GFX_SCREEN_PCT", screen_pct, 50, 150);
+            dyn_res = env_int("NX_GFX_DYN_RES", dyn_res, 0, 2);
+            shadows = env_int("NX_GFX_SHADOWS", shadows, 0, 3);
+            aa = env_int("NX_GFX_AA", aa, 0, 2);
+            textures = env_int("NX_GFX_TEXTURES", textures, 0, 3);
+            effects = env_int("NX_GFX_EFFECTS", effects, 0, 3);
+            postprocess = env_int("NX_GFX_POSTPROCESS", postprocess, 0, 2);
+            bloom = env_int("NX_GFX_BLOOM", bloom, 0, 3);
+            motion_blur = env_int("NX_GFX_MOTION_BLUR", motion_blur, 0, 1);
+            mesh_detail = env_int("NX_GFX_MESH_DETAIL", mesh_detail, 0, 2);
+
+            std::string body;
+            char line[128];
+            auto add_cvar = [&](const char* k, int v) {
+                std::snprintf(line, sizeof line, "%s=%d\n", k, v);
+                body += line;
+            };
+            auto add_cvar_s = [&](const char* k, const char* v) {
+                std::snprintf(line, sizeof line, "%s=%s\n", k, v);
+                body += line;
+            };
+
+            // Resolution & dynamic resolution
+            add_cvar("r.ScreenPercentage", screen_pct);
+            add_cvar("r.DynamicRes.OperationMode", dyn_res ? 2 : 0);
+
+            // Shadows (0..3)
+            static const int kShadowRes[] = {0, 512, 1024, 2048};
+            add_cvar("r.ShadowQuality", shadows);
+            add_cvar("r.Shadow.CSM.MaxCascades", shadows);
+            if (shadows > 0) add_cvar("r.Shadow.MaxResolution", kShadowRes[shadows]);
+
+            // Anti-Aliasing (0=Off, 1=FXAA, 2=TAA)
+            static const int kPostAA[] = {0, 2, 4};
+            static const int kSgAA[] = {0, 1, 3};
+            add_cvar("r.PostProcessAAQuality", kPostAA[aa]);
+
+            // Textures (0..3)
+            const int tex_mip_bias = (textures == 0) ? 2 : (textures == 1 ? 1 : 0);
+            add_cvar("r.Streaming.MipBias", tex_mip_bias);
+
+            // Effects (0..3)
+            static const int kParticleBias[] = {2, 1, 0, 0};
+            static const char* kSpawnScale[] = {"0.5", "0.75", "1.0", "1.0"};
+            static const int kTransDim[] = {16, 32, 48, 64};
+            static const int kRefract[] = {0, 1, 2, 2};
+            static const int kSepTrans[] = {0, 0, 1, 1};
+            add_cvar("r.ParticleLODBias", kParticleBias[effects]);
+            add_cvar_s("r.EmitterSpawnRateScale", kSpawnScale[effects]);
+            add_cvar("r.TranslucencyLightingVolumeDim", kTransDim[effects]);
+            add_cvar("r.RefractionQuality", kRefract[effects]);
+            add_cvar("r.SeparateTranslucency", kSepTrans[effects]);
+
+            // Post-Processing (0..2)
+            static const int kAo[] = {0, 0, 2};
+            static const int kSsr[] = {0, 0, 2};
+            static const int kFog[] = {0, 1, 1};
+            static const int kLens[] = {0, 0, 2};
+            static const int kSgPp[] = {0, 1, 3};
+            add_cvar("r.AmbientOcclusionLevels", kAo[postprocess]);
+            add_cvar("r.SSR.Quality", kSsr[postprocess]);
+            add_cvar("r.Fog", kFog[postprocess]);
+            add_cvar("r.LensFlareQuality", kLens[postprocess]);
+
+            // Bloom (0..3)
+            static const int kBloomQ[] = {0, 1, 3, 5};
+            add_cvar("r.BloomQuality", kBloomQ[bloom]);
+
+            // Motion Blur & Depth of Field (0..1)
+            add_cvar("r.MotionBlurQuality", motion_blur ? 2 : 0);
+            add_cvar("r.DepthOfFieldQuality", motion_blur ? 2 : 0);
+
+            // Mesh & Stage Detail (0..2)
+            static const int kSkelBias[] = {1, 0, 0};
+            static const int kDetail[] = {0, 0, 2};
+            static const char* kViewDist[] = {"0.6", "0.8", "1.0"};
+            static const int kSgView[] = {0, 1, 3};
+            static const int kSgFoliage[] = {0, 0, 2};
+            add_cvar("r.SkeletalMeshLODBias", kSkelBias[mesh_detail]);
+            add_cvar("r.DetailMode", kDetail[mesh_detail]);
+            add_cvar_s("r.ViewDistanceScale", kViewDist[mesh_detail]);
+
             if (!has_engine) {
-                std::string engine_ini;
-                if (!is_medium) {
-                    engine_ini += "[/Script/Engine.RendererSettings]\nr.DefaultFeature.Bloom=False\n"
-                                  "r.DefaultFeature.AmbientOcclusion=False\nr.DefaultFeature.MotionBlur=False\n"
-                                  "r.DefaultFeature.AntiAliasing=0\n\n";
-                }
+                std::string engine_ini = "[/Script/Engine.RendererSettings]\n";
+                std::snprintf(line, sizeof line, "r.DefaultFeature.Bloom=%s\n", bloom ? "True" : "False");
+                engine_ini += line;
+                std::snprintf(line, sizeof line, "r.DefaultFeature.AmbientOcclusion=%s\n", postprocess >= 2 ? "True" : "False");
+                engine_ini += line;
+                std::snprintf(line, sizeof line, "r.DefaultFeature.MotionBlur=%s\n", motion_blur ? "True" : "False");
+                engine_ini += line;
+                std::snprintf(line, sizeof line, "r.DefaultFeature.AntiAliasing=%d\n\n", aa);
+                engine_ini += line;
                 engine_ini += "[SystemSettings]\n";
                 engine_ini += body;
                 engine_ini += "\n[ConsoleVariables]\n";
@@ -791,18 +894,18 @@ void game::after_init() {
                 for (const char* p : kEnginePaths) add_virtual_file(p, engine_ini);
             }
             if (!has_gus) {
-                const char* gus_ini = is_medium
-                    ? "[ScalabilityGroups]\nsg.ResolutionQuality=90.000000\nsg.ViewDistanceQuality=1\n"
-                      "sg.AntiAliasingQuality=1\nsg.ShadowQuality=1\nsg.PostProcessQuality=1\n"
-                      "sg.TextureQuality=2\nsg.EffectsQuality=1\nsg.FoliageQuality=1\nsg.ShadingQuality=1\n"
-                    : "[ScalabilityGroups]\nsg.ResolutionQuality=85.000000\nsg.ViewDistanceQuality=0\n"
-                      "sg.AntiAliasingQuality=0\nsg.ShadowQuality=0\nsg.PostProcessQuality=0\n"
-                      "sg.TextureQuality=2\nsg.EffectsQuality=0\nsg.FoliageQuality=0\nsg.ShadingQuality=0\n";
+                char gus_ini[512];
+                std::snprintf(gus_ini, sizeof gus_ini,
+                    "[ScalabilityGroups]\nsg.ResolutionQuality=%d.000000\nsg.ViewDistanceQuality=%d\n"
+                    "sg.AntiAliasingQuality=%d\nsg.ShadowQuality=%d\nsg.PostProcessQuality=%d\n"
+                    "sg.TextureQuality=%d\nsg.EffectsQuality=%d\nsg.FoliageQuality=%d\nsg.ShadingQuality=%d\n",
+                    screen_pct, kSgView[mesh_detail], kSgAA[aa], shadows, kSgPp[postprocess],
+                    textures, effects, kSgFoliage[mesh_detail], kSgPp[postprocess]);
                 for (const char* p : kGusPaths) add_virtual_file(p, gus_ini);
             }
             if (!has_dp) {
                 std::string dp_cvars;
-                const char* start = body;
+                const char* start = body.c_str();
                 while (*start) {
                     const char* nl = std::strchr(start, '\n');
                     size_t len = nl ? size_t(nl - start) : std::strlen(start);
@@ -824,7 +927,9 @@ void game::after_init() {
                 }
                 for (const char* p : kDpPaths) add_virtual_file(p, dp_ini);
             }
-            log("dnfduel: applied built-in UE4 %s preset", is_medium ? "medium" : "low");
+            log("dnfduel: UE4 gfx preset=%s scale=%d%% dynres=%d shadow=%d aa=%d tex=%d fx=%d pp=%d bloom=%d blur=%d mesh=%d",
+                preset.c_str(), screen_pct, dyn_res ? 2 : 0, shadows, aa, textures, effects, postprocess,
+                bloom, motion_blur, mesh_detail);
         }
     }
     auto hook_sdk = [&](const char* name, HleFn fn) -> uint64_t {

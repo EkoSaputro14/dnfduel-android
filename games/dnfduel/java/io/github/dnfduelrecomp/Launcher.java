@@ -86,6 +86,7 @@ public class Launcher extends Activity {
     static final class Option {
         final String key, es, en;
         final String[] values, labelsEs, labelsEn;
+        String sectionEs, sectionEn;
         int pick;
 
         Option(String key, String es, String en, String[] values, String[] labelsEs, String[] labelsEn, int pick) {
@@ -96,6 +97,12 @@ public class Launcher extends Activity {
             this.labelsEs = labelsEs;
             this.labelsEn = labelsEn;
             this.pick = pick;
+        }
+
+        Option section(String sectionEs, String sectionEn) {
+            this.sectionEs = sectionEs;
+            this.sectionEn = sectionEn;
+            return this;
         }
     }
 
@@ -331,36 +338,113 @@ public class Launcher extends Activity {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
         // The game's texts (runtime language.h): its own language names, as a console lists them.
+        // Display & Resolution
         options.add(new Option("language", "Idioma de textos y subtítulos", "Text and subtitle language",
                 new String[] {"auto", "en-US", "es", "fr", "de", "it", "ja", "ko", "zh-Hans", "zh-Hant"},
                 new String[] {"Automático (idioma del dispositivo)", "English", "Español", "Français", "Deutsch",
                         "Italiano", "日本語", "한국어", "简体中文", "繁體中文"},
                 new String[] {"Automatic (device language)", "English", "Español", "Français", "Deutsch", "Italiano",
-                        "日本語", "한국어", "简体中文", "繁體中文"}, 0));
+                        "日本語", "한국어", "简体中文", "繁體中文"}, 0)
+                .section("Pantalla y resolución", "Display & Resolution"));
         options.add(new Option("RESOLUTION", "Resolución", "Resolution",
                 new String[] {"360p", "480p", "720p", "1080p"},
                 new String[] {"360p", "480p", "720p", "1080p"},
-                new String[] {"360p", "480p", "720p", "1080p"}, 2));
+                new String[] {"360p", "480p", "720p", "1080p"}, 3));
+        options.add(new Option("NX_GFX_SCREEN_PCT", "Escala de renderizado", "Render Scale",
+                new String[] {"65", "75", "85", "90", "100", "125"},
+                new String[] {"65%", "75%", "85%", "90%", "100% (Nativa)", "125% (Super)"},
+                new String[] {"65%", "75%", "85%", "90%", "100% (Native)", "125% (Super)"}, 4));
+        options.add(new Option("NX_GFX_DYN_RES", "Resolución dinámica", "Dynamic Resolution",
+                new String[] {"0", "2"},
+                new String[] {"Desactivada (Nítida)", "Activada (Auto)"},
+                new String[] {"Off (Sharp)", "On (Auto)"}, 0));
         options.add(new Option("NX_STRETCH", "Pantalla completa (estirar)", "Fullscreen (stretch)",
                 new String[] {"0", "1"},
                 new String[] {"Desactivada", "Activada"},
                 new String[] {"Off", "On"}, 0));
-        options.add(new Option("GRAPHICS", "Gráficos", "Graphics", new String[] {"low", "medium", "high"},
-                new String[] {"Bajos", "Medios", "Altos"}, new String[] {"Low", "Medium", "High"}, 0));
         options.add(new Option("NX_FPS_CAP", "Fotogramas por segundo", "Frame rate", new String[] {"30", "60"},
                 new String[] {"30 fps", "60 fps"}, new String[] {"30 fps", "60 fps"}, 1));
-        options.add(new Option("NX_SHADOWS", "Sombras", "Shadows", new String[] {"0", "1"},
-                new String[] {"Desactivadas", "Activadas"}, new String[] {"Off", "On"}, 1));
-        // Experimental: the runtime's heuristic (draws into mip levels above 0) was made on P5R, so it may take other
-        // effects with the bloom. Bloom stays on unless the player turns it off.
-        options.add(new Option("NX_DISABLE_BLOOM", "Bloom (experimental)", "Bloom (experimental)",
-                new String[] {"0", "1"},
-                new String[] {"Activado (normal)", "Desactivado"},
-                new String[] {"On (normal)", "Off"}, 0));
         options.add(new Option("NX_SHOW_FPS", "Contador de FPS", "FPS counter", new String[] {"0", "1"},
                 new String[] {"Desactivado", "Activado"}, new String[] {"Off", "On"}, 0));
+
+        // Graphics Quality (UE4)
+        options.add(new Option("GRAPHICS", "Perfil gráfico (UE4)", "Graphics Preset (UE4)",
+                new String[] {"low", "medium", "high", "custom"},
+                new String[] {"Bajo (HD Rápido)", "Medio (Equilibrado)", "Alto (Completo)", "Personalizado"},
+                new String[] {"Low (Fast HD)", "Medium (Balanced)", "High (Full)", "Custom"}, 0)
+                .section("Calidad gráfica (UE4)", "Graphics Quality (UE4)"));
+        options.add(new Option("NX_GFX_SHADOWS", "Calidad de sombras", "Shadow Quality",
+                new String[] {"0", "1", "2", "3"},
+                new String[] {"Desactivadas (Rápido)", "Bajas (512)", "Medias (1024)", "Altas (2048)"},
+                new String[] {"Off (Fast)", "Low (512)", "Medium (1024)", "High (2048)"}, 0));
+        options.add(new Option("NX_GFX_AA", "Suavizado (Anti-Aliasing)", "Anti-Aliasing",
+                new String[] {"0", "1", "2"},
+                new String[] {"Desactivado (Nítido)", "FXAA", "TAA"},
+                new String[] {"Off (Sharp)", "FXAA", "TAA"}, 0));
+        options.add(new Option("NX_GFX_TEXTURES", "Calidad de texturas", "Texture Quality",
+                new String[] {"0", "1", "2", "3"},
+                new String[] {"Baja", "Media", "Alta", "Épica"},
+                new String[] {"Low", "Medium", "High", "Epic"}, 2));
+        options.add(new Option("NX_GFX_EFFECTS", "Calidad de efectos (VFX)", "Effects Quality (VFX)",
+                new String[] {"0", "1", "2", "3"},
+                new String[] {"Baja", "Media", "Alta", "Épica"},
+                new String[] {"Low", "Medium", "High", "Epic"}, 0));
+        options.add(new Option("NX_GFX_POSTPROCESS", "Post-procesado", "Post-Processing",
+                new String[] {"0", "1", "2"},
+                new String[] {"Bajo", "Medio", "Alto"},
+                new String[] {"Low", "Medium", "High"}, 0));
+        options.add(new Option("NX_GFX_BLOOM", "Bloom / Resplandor", "Bloom",
+                new String[] {"0", "1", "2", "3"},
+                new String[] {"Desactivado", "Bajo", "Normal", "Alto"},
+                new String[] {"Off", "Low", "Normal", "High"}, 0));
+        options.add(new Option("NX_GFX_MOTION_BLUR", "Desenfoque de movimiento", "Motion Blur & DoF",
+                new String[] {"0", "1"},
+                new String[] {"Desactivado", "Activado"},
+                new String[] {"Off", "On"}, 0));
+        options.add(new Option("NX_GFX_MESH_DETAIL", "Detalle de modelos y escenario", "Mesh & Stage Detail",
+                new String[] {"0", "1", "2"},
+                new String[] {"Bajo", "Medio (Nítido)", "Alto"},
+                new String[] {"Low", "Medium (Sharp)", "High"}, 1));
+
+        // Advanced GPU / Vulkan
+        options.add(new Option("NX_FSR", "AMD FSR 1 (Upscaler)", "AMD FSR 1 (Upscaler)",
+                new String[] {"0", "1"},
+                new String[] {"Desactivado", "Activado (FSR 1)"},
+                new String[] {"Off", "On (FSR 1)"}, 0)
+                .section("GPU avanzada / Vulkan", "Advanced GPU / Vulkan"));
+        options.add(new Option("NX_FSR_SHARP", "Nitidez FSR 1", "FSR 1 Sharpness",
+                new String[] {"0.0", "0.2", "0.5", "1.0"},
+                new String[] {"Máxima (0.0)", "Alta (0.2)", "Media (0.5)", "Suave (1.0)"},
+                new String[] {"Max (0.0)", "High (0.2)", "Medium (0.5)", "Soft (1.0)"}, 1));
+        options.add(new Option("NX_MAX_ANISO", "Filtrado anisotrópico", "Anisotropic Filtering",
+                new String[] {"1", "4", "8", "16"},
+                new String[] {"Desactivado (1x)", "4x", "8x", "16x"},
+                new String[] {"Off (1x)", "4x", "8x", "16x"}, 2));
+        options.add(new Option("NX_LOD_BIAS", "Sesgo mipmap (LOD Bias)", "Texture LOD Bias",
+                new String[] {"-0.5", "0", "0.5", "1"},
+                new String[] {"Extra nítido (-0.5)", "Nativo (0.0)", "Suave (+0.5)", "Bajo (+1.0)"},
+                new String[] {"Extra Sharp (-0.5)", "Native (0.0)", "Soft (+0.5)", "Low (+1.0)"}, 1));
+        options.add(new Option("NX_PIPELINED", "Frames en cola GPU", "Pipelined GPU Frames",
+                new String[] {"0", "2", "3", "4"},
+                new String[] {"Desactivado (Sync)", "2 frames", "3 frames", "4 frames (Rápido)"},
+                new String[] {"Off (Sync)", "2 frames", "3 frames", "4 frames (Fast)"}, 3));
+        options.add(new Option("NX_UPLOAD_RING_MB", "Buffer de carga GPU (Streaming)", "GPU upload buffer (Streaming)",
+                new String[] {"64", "96", "128"},
+                new String[] {"64 MB (Dispositivos 4-6 GB)", "96 MB (Recomendado)", "128 MB (Mapas grandes / 8 GB+ RAM)"},
+                new String[] {"64 MB (4-6 GB devices)", "96 MB (Recommended)", "128 MB (Large maps / 8 GB+ RAM)"}, 0));
+        options.add(new Option("NX_SHADOWS", "Omitir mapas de sombras (Vulkan)", "Shadow Map Pass (Vulkan)",
+                new String[] {"1", "0"},
+                new String[] {"Auto (Activado)", "Forzar omisión (Exp.)"},
+                new String[] {"Auto (On)", "Force Skip (Exp.)"}, 0));
+        options.add(new Option("NX_DISABLE_BLOOM", "Omitir bloom mips (Vulkan)", "Bloom Pass Skip (Vulkan)",
+                new String[] {"0", "1"},
+                new String[] {"Normal (Desactivado)", "Forzar omisión (Exp.)"},
+                new String[] {"Normal (Off)", "Force Skip (Exp.)"}, 0));
+
+        // Controls
         options.add(new Option("NX_TOUCH_SHOW", "Controles táctiles", "On-screen controls", new String[] {"1", "0"},
-                new String[] {"Activados", "Desactivados"}, new String[] {"On", "Off"}, 0));
+                new String[] {"Activados", "Desactivados"}, new String[] {"On", "Off"}, 0)
+                .section("Controles", "Controls"));
         options.add(new Option("NX_TOUCH_HIDE", "Ocultar controles en pantalla", "Hide on-screen controls",
                 new String[] {"0", "1"},
                 new String[] {"Visibles", "Ocultos (invisibles pero funcionales)"},
@@ -383,10 +467,6 @@ public class Launcher extends Activity {
                 new String[] {"0", "1"},
                 new String[] {"Nintendo (A a la derecha, B abajo)", "Xbox / PC (A abajo, B a la derecha)"},
                 new String[] {"Nintendo (A right, B down)", "Xbox / PC (A down, B right)"}, 0));
-        options.add(new Option("NX_UPLOAD_RING_MB", "Buffer de carga GPU (Streaming)", "GPU upload buffer (Streaming)",
-                new String[] {"64", "96", "128"},
-                new String[] {"64 MB (Dispositivos 4-6 GB)", "96 MB (Recomendado)", "128 MB (Mapas grandes / 8 GB+ RAM)"},
-                new String[] {"64 MB (4-6 GB devices)", "96 MB (Recommended)", "128 MB (Large maps / 8 GB+ RAM)"}, 0));
         build();
     }
 
@@ -443,6 +523,15 @@ public class Launcher extends Activity {
         });
 
         for (final Option o : options) {
+            if (o.sectionEn != null) {
+                TextView hdr = new TextView(this);
+                hdr.setText(t(o.sectionEs, o.sectionEn));
+                hdr.setTextColor(PARCHMENT);
+                hdr.setTextSize(15);
+                hdr.setTypeface(Typeface.DEFAULT_BOLD);
+                hdr.setPadding(0, dp(14), 0, dp(4));
+                root.addView(hdr);
+            }
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
@@ -459,8 +548,18 @@ public class Launcher extends Activity {
             value.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    o.pick = (o.pick + 1) % o.values.length;
-                    value.setText(label(o));
+                    if ("GRAPHICS".equals(o.key)) {
+                        o.pick = (o.pick + 1) % 3;
+                        applyGraphicsPreset(o.values[o.pick]);
+                        updateButtons(getWindow().getDecorView());
+                    } else if (o.key.startsWith("NX_GFX_")) {
+                        o.pick = (o.pick + 1) % o.values.length;
+                        setOptionValue("GRAPHICS", "custom");
+                        updateButtons(getWindow().getDecorView());
+                    } else {
+                        o.pick = (o.pick + 1) % o.values.length;
+                        value.setText(label(o));
+                    }
                     save();
                 }
             });
@@ -612,10 +711,65 @@ public class Launcher extends Activity {
         setContentView(scroll);
     }
 
+    void setOptionValue(String key, String val) {
+        for (Option o : options) {
+            if (o.key.equals(key)) {
+                for (int k = 0; k < o.values.length; k++) {
+                    if (o.values[k].equals(val)) {
+                        o.pick = k;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    void applyGraphicsPreset(String preset) {
+        if ("medium".equals(preset)) {
+            setOptionValue("NX_GFX_SCREEN_PCT", "100");
+            setOptionValue("NX_GFX_DYN_RES", "0");
+            setOptionValue("NX_GFX_SHADOWS", "1");
+            setOptionValue("NX_GFX_AA", "1");
+            setOptionValue("NX_GFX_TEXTURES", "2");
+            setOptionValue("NX_GFX_EFFECTS", "1");
+            setOptionValue("NX_GFX_POSTPROCESS", "1");
+            setOptionValue("NX_GFX_BLOOM", "1");
+            setOptionValue("NX_GFX_MOTION_BLUR", "0");
+            setOptionValue("NX_GFX_MESH_DETAIL", "2");
+        } else if ("high".equals(preset)) {
+            setOptionValue("NX_GFX_SCREEN_PCT", "100");
+            setOptionValue("NX_GFX_DYN_RES", "0");
+            setOptionValue("NX_GFX_SHADOWS", "3");
+            setOptionValue("NX_GFX_AA", "2");
+            setOptionValue("NX_GFX_TEXTURES", "3");
+            setOptionValue("NX_GFX_EFFECTS", "3");
+            setOptionValue("NX_GFX_POSTPROCESS", "2");
+            setOptionValue("NX_GFX_BLOOM", "3");
+            setOptionValue("NX_GFX_MOTION_BLUR", "1");
+            setOptionValue("NX_GFX_MESH_DETAIL", "2");
+        } else {
+            setOptionValue("NX_GFX_SCREEN_PCT", "100");
+            setOptionValue("NX_GFX_DYN_RES", "0");
+            setOptionValue("NX_GFX_SHADOWS", "0");
+            setOptionValue("NX_GFX_AA", "0");
+            setOptionValue("NX_GFX_TEXTURES", "2");
+            setOptionValue("NX_GFX_EFFECTS", "0");
+            setOptionValue("NX_GFX_POSTPROCESS", "0");
+            setOptionValue("NX_GFX_BLOOM", "0");
+            setOptionValue("NX_GFX_MOTION_BLUR", "0");
+            setOptionValue("NX_GFX_MESH_DETAIL", "1");
+        }
+    }
+
     void refresh() {
         load();
         if (hasAccess() && dataReady()) {
             SaveFiles.convertExistingSaves();
+        }
+        String savedGfx = config.get("GRAPHICS");
+        if (savedGfx != null && config.get("NX_GFX_SHADOWS") == null && !"custom".equals(savedGfx)) {
+            applyGraphicsPreset(savedGfx);
         }
         for (Option o : options) {
             String v = config.get(o.key);
@@ -626,7 +780,8 @@ public class Launcher extends Activity {
                     String r = config.get("resolution");
                     if (r != null && r.contains("360")) v = "360p";
                     else if (r != null && r.contains("480")) v = "480p";
-                    else v = "720p";
+                    else if (r != null && r.contains("720")) v = "720p";
+                    else v = "1080p";
                 }
             }
             for (int k = 0; v != null && k < o.values.length; k++)
@@ -1187,15 +1342,11 @@ public class Launcher extends Activity {
             config.put("NX_RENDER_RES", "720p");
             config.put("NX_RES", "720p");
         }
-        for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_LOD_BIAS",
+        for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX",
                 "NX_INPUT_SCRIPT", "NX_INPUT", "NX_INPUT_RECORD"}) config.remove(k);
-        final String preset = config.get("GRAPHICS");
-        if ("low".equals(preset)) config.put("NX_LOD_BIAS", "1");
-        else if ("medium".equals(preset)) config.put("NX_LOD_BIAS", "0.5");
+        config.put("NX_GFX_PRESET", config.get("GRAPHICS"));
         if (!config.containsKey("NX_SUBMIT_CHUNK_DRAWS")) config.put("NX_SUBMIT_CHUNK_DRAWS", "150");
         if (!config.containsKey("NX_GPU_INDIRECT")) config.put("NX_GPU_INDIRECT", "0");
-        if (!config.containsKey("NX_FSR")) config.put("NX_FSR", "0");
-        if (!config.containsKey("NX_PIPELINED")) config.put("NX_PIPELINED", "3");
         if (!config.containsKey("NX_GPU_TIME_FEED")) config.put("NX_GPU_TIME_FEED", "1");
         writeConfig(new File(dataDir(), "config.txt"), config);
     }
