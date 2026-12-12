@@ -41,17 +41,21 @@ constexpr uint64_t kHeapBase = 0x5000000000ull;
 // 0x55_5555_0000 to 0x65_5555_0000 at every boot, inside 0x58..0x68: a Galaxy S23 refused the alias reservation
 // ("the range is in use", app_process64 at 0x5f_0972_b000). Below the modules nothing is mapped (ART keeps to the
 // low 4 GiB), so the alias region goes there. The guest learns it from svcGetInfo, like every region but the modules.
-constexpr uint64_t kAliasBase = 0x2000000000ull;
+// On Android 15/16 (e.g. MediaTek / Infinix X6871) parts of 0x20..0x30 can also be occupied, so memory_init() can
+// relocate or shrink the alias (and stack) reservation to a free 39-bit range if needed.
+inline uint64_t kAliasBase = 0x2000000000ull;
+inline uint64_t kAliasSize = 0x1000000000ull;
 // 0x6F_0000_0000 collides with system libraries and the dynamic linker on many 39-bit Android devices
 // (Xiaomi HyperOS / POCO F6, Poco F7, Redmi Note 14, Realme GT Neo 3T). 0x44_0000_0000 sits safely between modules
 // and heap, and memory_init() can fall back to another free range if needed.
 inline uint64_t kThunkBase = 0x4400000000ull;
+inline uint64_t kStackBase = 0x6800000000ull;
 #else
 constexpr uint64_t kAliasBase = 0x5800000000ull;
 constexpr uint64_t kThunkBase = 0x6F00000000ull;
-#endif
 constexpr uint64_t kAliasSize = 0x1000000000ull;
 constexpr uint64_t kStackBase = 0x6800000000ull;
+#endif
 // Kept below 0x70_0000_0000: Android (39-bit address space) maps the process's own libraries and heap up there.
 constexpr uint64_t kKernelBase = 0x6A00000000ull;
 #endif

@@ -1,7 +1,11 @@
 // Guest address space on the host: fixed reserved ranges, commit on demand, and a Horizon-style memory map
 // for svcQueryMemory.
+#include <algorithm>
+#include <cstdio>
 #include <map>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 #include <nx/runtime.h>
 
@@ -21,13 +25,124 @@ void reserve(uint64_t addr, uint64_t size, const char* what) {
               (unsigned long long)size);
 }
 
+#if defined(__ANDROID__)
+bool overlaps_module_guard(uint64_t addr, uint64_t size) {
+    // Keep the module arena and the 2 MiB below kModuleBase free for NCE's early stub pool.
+    constexpr uint64_t kGuardLo = kModuleBase - 0x200000ull;
+    constexpr uint64_t kGuardHi = kModuleBase + 0x20000000ull;
+    return addr < kGuardHi && addr + size > kGuardLo;
+}
+
+std::vector<std::pair<uint64_t, uint64_t>> find_free_android_gaps(uint64_t min_base) {
+    std::vector<std::pair<uint64_t, uint64_t>> busy;
+    constexpr uint64_t kGuardLo = kModuleBase - 0x200000ull;
+    constexpr uint64_t kGuardHi = kModuleBase + 0x20000000ull;
+    busy.emplace_back(kGuardLo, kGuardHi);
+    if (std::FILE* f = std::fopen("/proc/self/maps", "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof line, f)) {
+            unsigned long long s = 0, e = 0;
+            if (std::sscanf(line, "%llx-%llx", &s, &e) == 2 && e > s)
+                busy.emplace_back(uint64_t(s), uint64_t(e));
+        }
+        std::fclose(f);
+    }
+    std::sort(busy.begin(), busy.end());
+    std::vector<std::pair<uint64_t, uint64_t>> gaps;
+    constexpr uint64_t kAlign = 0x4000000ull;  // 64 MiB alignment
+    uint64_t cur = (min_base + kAlign - 1) & ~(kAlign - 1);
+    const uint64_t limit = (kAddressSpaceBase + kAddressSpaceSize) & ~(kAlign - 1);
+    for (const auto& [s, e] : busy) {
+        if (e <= cur) continue;
+        if (s >= limit) break;
+        if (s > cur) {
+            uint64_t gap_end = s & ~(kAlign - 1);
+            if (gap_end > cur) gaps.emplace_back(cur, gap_end - cur);
+        }
+        if (e > cur) cur = (e + kAlign - 1) & ~(kAlign - 1);
+        if (cur >= limit) break;
+    }
+    if (cur < limit) gaps.emplace_back(cur, limit - cur);
+    std::sort(gaps.begin(), gaps.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    return gaps;
+}
+
+void reserve_stack_android() {
+    if (plat::reserve(kStackBase, kStackSize)) return;
+    const uint64_t orig = kStackBase;
+    static const uint64_t kStackFallback[] = {0x6C00000000ull, 0x6400000000ull, 0x5800000000ull, 0x4800000000ull,
+                                              0x3800000000ull, 0x2800000000ull, 0x1800000000ull};
+    for (uint64_t cand : kStackFallback) {
+        if (overlaps_module_guard(cand, kStackSize)) continue;
+        if (plat::reserve(cand, kStackSize)) {
+            log("memory: stack range %llx (+%llx) is in use on this device: using %llx",
+                (unsigned long long)orig, (unsigned long long)kStackSize, (unsigned long long)cand);
+            kStackBase = cand;
+            return;
+        }
+    }
+    for (const auto& [base, len] : find_free_android_gaps(0x0400000000ull)) {
+        if (len < kStackSize) break;
+        if (plat::reserve(base, kStackSize)) {
+            log("memory: stack range %llx (+%llx) is in use on this device: using %llx",
+                (unsigned long long)orig, (unsigned long long)kStackSize, (unsigned long long)base);
+            kStackBase = base;
+            return;
+        }
+    }
+    fatal("cannot reserve stack at %llx (+%llx): the range is in use", (unsigned long long)orig,
+          (unsigned long long)kStackSize);
+}
+
+void reserve_alias_android() {
+    if (plat::reserve(kAliasBase, kAliasSize)) return;
+    const uint64_t orig_base = kAliasBase;
+    const uint64_t orig_size = kAliasSize;
+    const uint64_t as_end = kAddressSpaceBase + kAddressSpaceSize;
+    static const uint64_t kAliasSizes[] = {0x1000000000ull, 0x800000000ull, 0x400000000ull};
+    static const uint64_t kAliasCandidates[] = {0x2000000000ull, 0x1000000000ull, 0x3000000000ull, 0x5800000000ull,
+                                                0x0800000000ull, 0x4800000000ull, 0x7000000000ull, 0x2800000000ull,
+                                                0x1800000000ull, 0x3800000000ull};
+    for (uint64_t sz : kAliasSizes) {
+        for (uint64_t cand : kAliasCandidates) {
+            if (cand + sz > as_end || overlaps_module_guard(cand, sz)) continue;
+            if (plat::reserve(cand, sz)) {
+                log("memory: alias range %llx (+%llx) is in use on this device: using %llx (+%llx)",
+                    (unsigned long long)orig_base, (unsigned long long)orig_size, (unsigned long long)cand,
+                    (unsigned long long)sz);
+                kAliasBase = cand;
+                kAliasSize = sz;
+                return;
+            }
+        }
+    }
+    // Fragmented 39-bit address space (e.g. Android 15/16 ASLR): pick the largest free gap in /proc/self/maps.
+    for (uint64_t min_base : {uint64_t(0x0400000000ull), kAddressSpaceBase}) {
+        for (const auto& [base, len] : find_free_android_gaps(min_base)) {
+            uint64_t sz = std::min(len, orig_size);
+            while (sz >= 0x40000000ull) {  // down to 1 GiB minimum
+                if (!overlaps_module_guard(base, sz) && plat::reserve(base, sz)) {
+                    log("memory: alias range %llx (+%llx) is in use on this device: using %llx (+%llx)",
+                        (unsigned long long)orig_base, (unsigned long long)orig_size, (unsigned long long)base,
+                        (unsigned long long)sz);
+                    kAliasBase = base;
+                    kAliasSize = sz;
+                    return;
+                }
+                sz = (sz / 2) & ~0xFFFull;
+            }
+        }
+    }
+    fatal("cannot reserve alias at %llx (+%llx): the range is in use", (unsigned long long)orig_base,
+          (unsigned long long)orig_size);
+}
+#endif
+
 }  // namespace
 
 void memory_init() {
     reserve(kModuleBase, 0x20000000, "modules");
     reserve(kHeapBase, kHeapMax, "heap");
-    reserve(kAliasBase, kAliasSize, "alias");
-    reserve(kStackBase, kStackSize, "stack");
     reserve(kKernelBase, kKernelSize, "kernel");
     // The thunk range only names HLE functions: calls to it are dispatched by address (loader.cpp) and nothing is ever
     // mapped, read or run there, so a host mapping already in it is harmless. On a POCO F6 (Android 15, Adreno 735,
@@ -55,13 +170,18 @@ void memory_init() {
         log("memory: thunk range %llx (+%llx) already in use on this device: not reserved (only an address range for "
             "HLE calls, never mapped)", (unsigned long long)kThunkBase, (unsigned long long)kThunkSize);
 #endif
+#if defined(__ANDROID__)
+    reserve_stack_android();
+    reserve_alias_android();
+#else
+    reserve(kAliasBase, kAliasSize, "alias");
+    reserve(kStackBase, kStackSize, "stack");
+#endif
     // Only the alias and stack regions are free for the guest to pick addresses in (nn::os maps shared memory,
     // transfer memory and thread stacks at random free addresses); everything else is reported inaccessible.
-    uint64_t end = kAddressSpaceBase + kAddressSpaceSize;
-    vm_set(kAddressSpaceBase, kAliasBase - kAddressSpaceBase, kMemInaccessible, 0);
-    if (kAliasBase + kAliasSize < kStackBase)  // Android: the alias sits below the modules (runtime.h)
-        vm_set(kAliasBase + kAliasSize, kStackBase - (kAliasBase + kAliasSize), kMemInaccessible, 0);
-    vm_set(kStackBase + kStackSize, end - (kStackBase + kStackSize), kMemInaccessible, 0);
+    vm_set(kAddressSpaceBase, kAddressSpaceSize, kMemInaccessible, 0);
+    vm_set(kAliasBase, kAliasSize, kMemFree, 0);
+    vm_set(kStackBase, kStackSize, kMemFree, 0);
 }
 
 bool commit(uint64_t addr, uint64_t size) {
