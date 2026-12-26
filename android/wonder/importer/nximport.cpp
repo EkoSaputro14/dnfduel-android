@@ -499,6 +499,8 @@ struct Nca {
     uint8_t hdr[0xC00];
     uint8_t content_type = 0;
     uint64_t title_id = 0;
+    uint32_t version = 0;      // title version from the meta NCA's CNMT (updates: higher is newer)
+    bool version_known = false;
     int rev = 0;
     bool has_rights = false;
     uint8_t rights[16];
@@ -900,6 +902,66 @@ std::vector<ContEntry> read_xci(Storage* st, const std::string& label, std::stri
     return out;
 }
 
+// ---- title versions from meta NCAs (CNMT), to choose between several updates ----
+//
+// A merged XCI carries its own update program next to the base, so adding a separate update NSP puts two
+// update programs in the folder. The meta NCA (content type 1) of each title holds a .cnmt file whose
+// header is {title_id u64, version u32, ...} and whose content entries name the program NCA by content
+// id (its file name). Searching the .cnmt for a program's content id avoids depending on the entry
+// layout, which varies with the meta type's extended header.
+void assign_versions(std::vector<std::unique_ptr<Nca>>& programs, std::vector<std::unique_ptr<Nca>>& metas) {
+    for (auto& meta : metas) {
+        if (!meta->key_ok || !meta->sec[0].present || meta->sec[0].partition() != 1) continue;
+        try {
+            Storage* sec = plain_section(*meta, 0);
+            for (const ContEntry& f : read_pfs(sec, 0, false, meta->name)) {
+                if (!ends_with(lower(f.name), ".cnmt") || f.size < 0x20 || f.size > (1u << 20)) continue;
+                std::vector<uint8_t> cnmt(size_t(f.size));
+                sec->read(f.off, cnmt.data(), cnmt.size());
+                uint32_t version = rd32(cnmt.data() + 8);
+                for (auto& prog : programs) {
+                    if ((prog->title_id & ~0xFFFull) != (meta->title_id & ~0xFFFull)) continue;
+                    std::string stem = lower(prog->name);
+                    if (ends_with(stem, ".nca")) stem.resize(stem.size() - 4);
+                    if (stem.size() != 32) continue;
+                    uint8_t id[16];
+                    bool hex_ok = true;
+                    for (int i = 0; i < 16 && hex_ok; i++) {
+                        auto nib = [](char c) {
+                            return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+                        };
+                        int hi = nib(stem[2 * i]), lo = nib(stem[2 * i + 1]);
+                        hex_ok = hi >= 0 && lo >= 0;
+                        id[i] = uint8_t(hi << 4 | lo);
+                    }
+                    if (!hex_ok) continue;
+                    for (size_t at = 0x20; at + 16 <= cnmt.size(); at++)
+                        if (std::memcmp(cnmt.data() + at, id, 16) == 0) {
+                            if (!prog->version_known || version > prog->version) prog->version = version;
+                            prog->version_known = true;
+                            break;
+                        }
+                }
+            }
+        } catch (const Fail&) {
+            // an unreadable meta NCA only means its programs keep an unknown version
+        }
+    }
+}
+
+// Whether update `cand` should replace the already chosen update `cur`: the newer title version wins.
+// With no version on either side (no readable meta NCA), a separate update NSP is taken over the update
+// merged into an XCI, since adding it was the deliberate act.
+bool newer_update(const Nca& cur, const Nca& cand) {
+    if (cand.version_known && cur.version_known) return cand.version > cur.version;
+    if (cand.version_known != cur.version_known) return cand.version_known;
+    return ends_with(lower(cand.src), ".nsp") && ends_with(lower(cur.src), ".xci");
+}
+
+std::string version_str(const Nca& n) {
+    return n.version_known ? "version " + std::to_string(n.version) : "unknown version";
+}
+
 // ---- output ----
 
 void mkdirs(const std::string& path) {
@@ -1250,13 +1312,16 @@ int import_main(Run& run, const std::vector<InputFile>& inputs, std::string& err
     std::vector<ScannedEntry> entries;
     std::map<std::string, Ticket> tickets;
     scan_inputs(run, inputs, keys, hk, owned_files, entries, tickets);
-    std::vector<std::unique_ptr<Nca>> ncas;
+    std::vector<std::unique_ptr<Nca>> ncas, metas;
     for (auto& e : entries) {
         std::string n = lower(e.name);
         if (!ends_with(n, ".nca") && !ends_with(n, ".ncz")) continue;
         if (ends_with(n, ".ncz")) fail("%s: compressed NCZ content is not supported; use an uncompressed NSP/XCI", e.name.c_str());
         auto nca = open_nca(e.nsp, e.off, e.size, e.name, keys, hk, tickets);
-        if (nca && nca->content_type == 0) {
+        if (nca && nca->content_type == 1) {
+            nca->src = e.cont;
+            metas.push_back(std::move(nca));
+        } else if (nca && nca->content_type == 0) {
             nca->src = e.cont;
             run.log("found program %s in %s: title %s%s%s", e.name.c_str(), e.cont.c_str(), tid_str(nca->title_id).c_str(),
                     nca->key_ok ? "" : " (no key: ", nca->key_ok ? "" : (nca->key_problem + ")").c_str());
@@ -1269,8 +1334,9 @@ int import_main(Run& run, const std::vector<InputFile>& inputs, std::string& err
         }
     }
     secure_zero(hk, sizeof hk);
+    assign_versions(ncas, metas);
 
-    // choose the title: the base program and at most one update program
+    // choose the title: the base program and the newest update program
     std::set<uint64_t> titles;
     for (auto& n : ncas) titles.insert(n->title_id & ~0xFFFull);
     uint64_t app = opt.title_id & ~0xFFFull;
@@ -1298,8 +1364,20 @@ int import_main(Run& run, const std::vector<InputFile>& inputs, std::string& err
                 is_patch |= n->sec[i].is_patch();
             }
         if (is_patch) {
-            if (patch) fail("two updates for the same game in the folder (%s, %s): keep only one update", (patch->src + "/" + patch->name).c_str(), (n->src + "/" + n->name).c_str());
-            patch = n.get(), patch_romfs = romfs;
+            if (!patch) {
+                patch = n.get(), patch_romfs = romfs;
+            } else if (lower(patch->name) == lower(n->name)) {
+                run.log("duplicate update %s in %s ignored", n->name.c_str(), n->src.c_str());
+            } else if (newer_update(*patch, *n)) {
+                run.log("two updates in the folder: using %s (%s, %s) over %s (%s, %s)", n->name.c_str(),
+                        n->src.c_str(), version_str(*n).c_str(), patch->name.c_str(), patch->src.c_str(),
+                        version_str(*patch).c_str());
+                patch = n.get(), patch_romfs = romfs;
+            } else {
+                run.log("two updates in the folder: using %s (%s, %s) over %s (%s, %s)", patch->name.c_str(),
+                        patch->src.c_str(), version_str(*patch).c_str(), n->name.c_str(), n->src.c_str(),
+                        version_str(*n).c_str());
+            }
         } else {
             if (base) fail("two base programs for the same game in the folder (%s, %s): keep only one", (base->src + "/" + base->name).c_str(), (n->src + "/" + n->name).c_str());
             base = n.get(), base_romfs = romfs;
@@ -1592,18 +1670,22 @@ int extract_exefs_main(Run& run, const std::vector<InputFile>& inputs, bool with
     std::map<std::string, Ticket> tickets;
     scan_inputs(run, inputs, keys, hk, owned_files, entries, tickets);
 
-    std::vector<std::unique_ptr<Nca>> ncas;
+    std::vector<std::unique_ptr<Nca>> ncas, metas;
     for (auto& e : entries) {
         std::string n = lower(e.name);
         if (!ends_with(n, ".nca") && !ends_with(n, ".ncz")) continue;
         if (ends_with(n, ".ncz")) fail("%s: compressed NCZ content is not supported; use an uncompressed NSP/XCI", e.name.c_str());
         auto nca = open_nca(e.nsp, e.off, e.size, e.name, keys, hk, tickets);
-        if (nca && nca->content_type == 0) {
+        if (nca && nca->content_type == 1) {
+            nca->src = e.cont;
+            metas.push_back(std::move(nca));
+        } else if (nca && nca->content_type == 0) {
             nca->src = e.cont;
             ncas.push_back(std::move(nca));
         }
     }
     secure_zero(hk, sizeof hk);
+    assign_versions(ncas, metas);
     if (ncas.empty()) fail("no program NCA (Base or Update) found in the NSP/XCI file(s)");
 
     uint64_t app = opt.title_id & ~0xFFFull;
@@ -1614,8 +1696,11 @@ int extract_exefs_main(Run& run, const std::vector<InputFile>& inputs, bool with
         bool is_patch = false;
         for (int i = 0; i < 4; i++)
             if (n->sec[i].present && n->sec[i].partition() == 0) is_patch |= n->sec[i].is_patch();
-        if (is_patch) patch = n.get();
-        else base = n.get();
+        if (is_patch) {
+            if (!patch || (lower(patch->name) != lower(n->name) && newer_update(*patch, *n))) patch = n.get();
+        } else if (!base || lower(base->name) != lower(n->name)) {
+            base = n.get();
+        }
     }
     Nca* target = patch ? patch : base;
     if (!target) fail("no program NCA matching title %s", tid_str(app).c_str());
@@ -1937,15 +2022,19 @@ std::unique_ptr<GameImage> GameImage::open(const std::vector<InputFile>& inputs,
                 secure_zero(t, sizeof t);
             }
         }
-        std::vector<std::unique_ptr<Nca>> programs;
+        std::vector<std::unique_ptr<Nca>> programs, metas;
         for (const Ent& e : ents) {
             std::string n = lower(e.name);
             if (ends_with(n, ".ncz")) fail("%s: compressed NCZ content is not supported; use an uncompressed NSP/XCI", e.name.c_str());
             if (!ends_with(n, ".nca")) continue;
             auto nca = open_nca(e.st, e.off, e.size, e.name, keys, hk, tickets);
-            if (nca && nca->content_type == 0) programs.push_back(std::move(nca));
+            if (!nca) continue;
+            nca->src = e.cont;
+            if (nca->content_type == 0) programs.push_back(std::move(nca));
+            else if (nca->content_type == 1) metas.push_back(std::move(nca));
         }
         secure_zero(hk, sizeof hk);
+        assign_versions(programs, metas);
         uint64_t app = title_id & ~0xFFFull;
         bool base_sparse = false;
         for (auto& n : programs) {
@@ -1955,12 +2044,15 @@ std::unique_ptr<GameImage> GameImage::open(const std::vector<InputFile>& inputs,
                 if (n->sec[i].present && n->sec[i].partition() == 0)
                     is_patch |= n->sec[i].is_patch(), is_sparse |= n->sec[i].is_sparse();
             if (is_patch) {
-                if (im.patch) fail("several updates in the files given (%s, %s)", im.patch->name.c_str(), n->name.c_str());
-                im.patch = std::move(n);
+                if (!im.patch || (lower(im.patch->name) != lower(n->name) && newer_update(*im.patch, *n)))
+                    im.patch = std::move(n);
             } else {
-                if (im.base) fail("several games in the files given (%s, %s)", tid_str(im.base->title_id).c_str(), tid_str(n->title_id).c_str());
-                base_sparse = is_sparse;
-                im.base = std::move(n);
+                if (im.base && lower(im.base->name) != lower(n->name))
+                    fail("several games in the files given (%s, %s)", tid_str(im.base->title_id).c_str(), tid_str(n->title_id).c_str());
+                if (!im.base) {
+                    base_sparse = is_sparse;
+                    im.base = std::move(n);
+                }
             }
         }
         if (!im.base) fail(app ? "the files hold no base game of title %s" : "no base game found", tid_str(app).c_str());
