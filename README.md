@@ -1,7 +1,7 @@
 # DNF Duel — Native Android Port (`arm64-v8a`)
 
 > [!NOTE]
-> **Active Development (`v0.2.0`)**: Runs Nintendo Switch **DNF Duel** natively on ARM64 Android using Native Code Execution (NCE), Switch OS HLE, and runtime NVN → Vulkan + Maxwell → SPIR-V translation. Diagnostic logging (`nx.log`) remains enabled to assist compatibility testing across devices.
+> **Active Development (`v0.2.2`)**: Runs Nintendo Switch **DNF Duel** natively on ARM64 Android using Native Code Execution (NCE), Switch OS HLE, and runtime NVN → Vulkan + Maxwell → SPIR-V translation. Diagnostic logging (`nx.log`) remains enabled to assist compatibility testing across devices.
 >
 > **Legal Notice**: This repository and its release APKs contain **no game assets, copyrighted Switch binaries, or decryption keys**. You must supply your own legal Nintendo Switch dump and console keys.
 
@@ -48,7 +48,7 @@ All 5 Season Pass DLC unlockers (`0100380017D3F001`–`005`: **Spectre**, **Braw
 
 ### Step 1 — Install the APK & Grant Permissions
 
-1. Download **`dnfduel-v0.2.0-arm64.apk`** from [GitHub Releases](https://github.com/EkoSaputro14/dnfduel-android/releases) and install it on your Android device.
+1. Download **`dnfduel-v0.2.2-arm64.apk`** from [GitHub Releases](https://github.com/EkoSaputro14/dnfduel-android/releases) and install it on your Android device.
 2. Open **DNF Duel** once and grant **All files access** (`MANAGE_EXTERNAL_STORAGE`) when prompted. This allows the app to read/write `/sdcard/DNF Duel/` (settings, saves, shader caches, DLC mounts) and access `.nsp`/`.xci` dumps on internal storage or microSD.
 
 ### Step 2 — Provide Game Data (Choose One Method)
