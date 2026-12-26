@@ -68,6 +68,10 @@ bool g_require_sg32 = false;  // compute pipelines are made with a required subg
 VkPhysicalDeviceProperties g_device_props{};
 VkPhysicalDeviceFeatures g_features{};  // the core features enabled (vk_features())
 VkDescriptorPool g_descriptors = VK_NULL_HANDLE;
+// Synchronous path only: extra pools for a submit whose sets outgrow g_descriptors, destroyed where
+// g_descriptors is reset (gpu_submit, after the previous submit was waited for).
+std::vector<VkDescriptorPool> g_descriptor_overflow;
+bool g_descriptor_overflow_failed = false;  // creating one failed this submit: do not retry per set
 
 // The per-submit upload buffer (nvn_vk.h): one host-visible buffer, bump-allocated, reset at every submit.
 VkBuffer g_upload = VK_NULL_HANDLE;
@@ -544,20 +548,47 @@ Upload upload(const void* data, uint64_t size, uint64_t align) {
 
 VkDescriptorSet descriptor_set(VkDescriptorSetLayout layout) {
     if (async_gpu()) return frame_descriptor_set(layout);
+    if (!g_descriptors) g_descriptors = make_descriptor_pool();
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = g_descriptors;
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &layout;
     VkDescriptorSet set = VK_NULL_HANDLE;
-    if (p_vkAllocateDescriptorSets(g_device, &ai, &set) != VK_SUCCESS) log("nvn/vk: descriptor pool exhausted");
-    return set;
+    // The active pool can be null when its creation failed under memory pressure: allocating from a null
+    // pool is undefined behaviour, so skip straight to the overflow spill below.
+    VkResult r = VK_ERROR_OUT_OF_POOL_MEMORY;
+    if (VkDescriptorPool active = g_descriptor_overflow.empty() ? g_descriptors : g_descriptor_overflow.back()) {
+        ai.descriptorPool = active;
+        r = p_vkAllocateDescriptorSets(g_device, &ai, &set);
+        if (r == VK_SUCCESS) return set;
+    }
+    // A null set here is not benign: bind_sets skips it and the shader runs with stale bindings, which
+    // strict drivers answer with DEVICE_LOST. Spill into a fresh pool, as the frame slots do.
+    if (!g_descriptor_overflow_failed && g_descriptor_overflow.size() < 4) {
+        if (VkDescriptorPool pool = make_descriptor_pool()) {
+            ai.descriptorPool = pool;
+            if (p_vkAllocateDescriptorSets(g_device, &ai, &set) == VK_SUCCESS) {
+                g_descriptor_overflow.push_back(pool);
+                log("nvn/vk: descriptor pool overflow (result %d): using overflow pool %zu", int(r),
+                    g_descriptor_overflow.size());
+                return set;
+            }
+            p_vkDestroyDescriptorPool(g_device, pool, nullptr);
+        }
+        g_descriptor_overflow_failed = true;  // out of memory, most likely: one attempt per submit is enough
+    }
+    log("nvn/vk: descriptor pool exhausted (vkAllocateDescriptorSets result %d, %zu overflow pools)", int(r),
+        g_descriptor_overflow.size());
+    return VK_NULL_HANDLE;
 }
 
 VkDescriptorPool make_descriptor_pool() {
 #ifdef __ANDROID__
     VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024},
-                                    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},
-                                    {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 128}, {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 128},
+                                    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 512},
+                                    // Uniform texel buffers peak far above the old 128 in battle (524 measured on a
+                                    // Mali-G68, DNF Duel v1.0.1): a pool smaller than the peak only works on drivers
+                                    // that over-allocate past poolSize, and fails the whole submit on stricter ones.
+                                    {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 2048}, {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 512},
                                     {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4096}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = 2048;
@@ -572,7 +603,8 @@ VkDescriptorPool make_descriptor_pool() {
     dpi.poolSizeCount = uint32_t(sizeof sizes / sizeof sizes[0]);
     dpi.pPoolSizes = sizes;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    p_vkCreateDescriptorPool(g_device, &dpi, nullptr, &pool);
+    VkResult r = p_vkCreateDescriptorPool(g_device, &dpi, nullptr, &pool);
+    if (r != VK_SUCCESS) log("nvn/vk: vkCreateDescriptorPool failed (result %d)", int(r));
     return pool;
 }
 
@@ -705,7 +737,10 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     bool async = async_gpu();
     if (!async) {  // the previous submit was waited for: all of it is free
         free_retired_images(UINT64_MAX);
-        p_vkResetDescriptorPool(g_device, g_descriptors, 0);
+        if (g_descriptors) p_vkResetDescriptorPool(g_device, g_descriptors, 0);
+        for (VkDescriptorPool pool : g_descriptor_overflow) p_vkDestroyDescriptorPool(g_device, pool, nullptr);
+        g_descriptor_overflow.clear();
+        g_descriptor_overflow_failed = false;
         g_upload_used = 0;
     } else if (pipelined()) {  // what the retired submits were the last to use (they free nothing themselves)
         free_retired_images(frame_completed());

@@ -91,6 +91,11 @@ struct Slot {
     bool ok = true;                       // the current part is recording (a failed begin leaves nothing to queue)
     VkSemaphore acquired = VK_NULL_HANDLE;          // a present's swapchain image
     VkDescriptorPool descriptors = VK_NULL_HANDLE;  // made on first use (presents need none)
+    // Extra pools for a submit whose sets outgrow the main pool (or whose allocation fails under memory
+    // pressure, as on MediaTek/Mali at battle load): destroyed when the slot retires, so their memory
+    // returns to the system instead of staying in a bigger permanent pool.
+    std::vector<VkDescriptorPool> overflow;
+    bool overflow_failed = false;  // creating an overflow pool failed this submit: do not retry per set
     bool descriptors_used = false;
     uint32_t sets_used = 0, descs_used[16] = {};  // allocated from the pool since its reset (peak logged by frame_log)
     std::atomic<bool> reset_done{true};  // the janitor reset its pools (nvn_janitor.cpp); frame_begin waits for it
@@ -295,6 +300,17 @@ uint32_t queued_fences(const Slot& s, uint32_t upto, VkFence* out) {
     return n;
 }
 
+// Frees a slot's descriptor pools for reuse: the main pool is reset (kept for the next submit), overflow
+// pools are destroyed. Null-safe: pool creation can fail under memory pressure, and resetting or allocating
+// from a null pool is undefined behaviour on strict drivers.
+void reset_slot_descriptors(Slot& s) {
+    if (s.descriptors_used && s.descriptors) p_vkResetDescriptorPool(vk_device(), s.descriptors, 0);
+    for (VkDescriptorPool pool : s.overflow) p_vkDestroyDescriptorPool(vk_device(), pool, nullptr);
+    s.overflow.clear();
+    s.descriptors_used = false;
+    s.sets_used = 0, std::fill(std::begin(s.descs_used), std::end(s.descs_used), 0u);
+}
+
 bool retire_oldest() {
     Slot* s = nullptr;
     for (uint32_t k = 0; k < g_slot_count; k++)
@@ -313,15 +329,12 @@ bool retire_oldest() {
         s->reset_done.store(false, std::memory_order_relaxed);
         janitor_run([s] {
             if (g_slot_pools && s->pool_used) p_vkResetCommandPool(vk_device(), s->pool, 0);
-            if (s->descriptors_used) p_vkResetDescriptorPool(vk_device(), s->descriptors, 0);
-            s->pool_used = s->descriptors_used = false;
-            s->sets_used = 0, std::fill(std::begin(s->descs_used), std::end(s->descs_used), 0u);
+            reset_slot_descriptors(*s);
+            s->pool_used = false;
             s->reset_done.store(true, std::memory_order_release);
         });
     } else {
-        if (s->descriptors_used) p_vkResetDescriptorPool(vk_device(), s->descriptors, 0);
-        s->descriptors_used = false;
-        s->sets_used = 0, std::fill(std::begin(s->descs_used), std::end(s->descs_used), 0u);
+        reset_slot_descriptors(*s);
     }
     g_tail = std::max(g_tail, s->ring_end);
     g_completed = s->serial;
@@ -551,6 +564,7 @@ VkCommandBuffer frame_begin(bool replay) {
     g_begin = g_part_head = g_head;
     g_spill_buf = VK_NULL_HANDLE, g_spill_ptr = nullptr, g_spill_size = g_spill_used = g_spill_total = 0;
     s.replay = replay, s.part = s.queued = s.waited = 0, s.split_part = -1, s.ok = true;
+    s.overflow_failed = false;
     s.begin_ns = plat::monotonic_ns();
     g_plan_dispatches = g_seen_dispatches = 0;
     g_chunking = false;
@@ -661,7 +675,10 @@ void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> w
         log("nvn/vk: heavy submit queued final part=%u ok=%d ring=%lluMB spill=%lluMB", s.part, int(has_last),
             (unsigned long long)((g_head - g_begin) >> 20), (unsigned long long)(g_spill_total >> 20));
     if (has_last) s.queued |= 1u << s.part;
-    if (!s.queued) return;  // nothing ran: no results to copy back, the slot stays free
+    if (!s.queued) {  // nothing ran: no results to copy back, and the slot is never retired, so free its
+        reset_slot_descriptors(s);  // descriptor pools now or the next submit on this slot inherits stale sets
+        return;
+    }
     s.serial = ++g_submitted;
     s.ring_end = g_head;
     s.write_backs = std::move(write_backs);
@@ -725,7 +742,11 @@ void frame_log(uint64_t frames) {
             (unsigned long long)waits, double(g_game_wait_ns.exchange(0)) / 1e6 / double(frames));
     if (g_peak_sets) {
         log("nvn/vk: descriptor pool peak per submit: %u sets, ubo %u, ubo dynamic %u, ssbo %u, sampler %u, storage image %u, "
+#ifdef __ANDROID__
+            "texel %u+%u (pool: 2048 sets, 4096 / 4096 / 1024 / 4096 / 512 / 2048+512)",
+#else
             "texel %u+%u (pool: 32768 sets, 65536 / 65536 / 16384 / 65536 / 4096 / 1024+1024)",
+#endif
             g_peak_sets, g_peak_descs[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER], g_peak_descs[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC],
             g_peak_descs[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER], g_peak_descs[VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER],
             g_peak_descs[VK_DESCRIPTOR_TYPE_STORAGE_IMAGE], g_peak_descs[VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER],
@@ -877,7 +898,7 @@ VkDescriptorSet frame_descriptor_set(VkDescriptorSetLayout layout) {
     if (!g_current) return VK_NULL_HANDLE;
     Slot& s = *g_current;
     if (!s.descriptors) s.descriptors = make_descriptor_pool();
-    s.descriptors_used = true;
+    if (s.descriptors) s.descriptors_used = true;
     {
         uint32_t c[16] = {};
         descriptor_layout_counts(layout, c);
@@ -886,12 +907,41 @@ VkDescriptorSet frame_descriptor_set(VkDescriptorSetLayout layout) {
         for (int t = 0; t < 16; t++) s.descs_used[t] += c[t], g_peak_descs[t] = std::max(g_peak_descs[t], s.descs_used[t]);
     }
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = s.descriptors;
+    // Once a submit has overflowed, its newest overflow pool is the active one: keep filling it before
+    // making another, so a submit that outgrows the main pool by a little makes exactly one extra pool.
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &layout;
     VkDescriptorSet set = VK_NULL_HANDLE;
-    if (p_vkAllocateDescriptorSets(vk_device(), &ai, &set) != VK_SUCCESS) log("nvn/vk: descriptor pool exhausted");
-    return set;
+    // The active pool can be null when its creation failed under memory pressure: allocating from a null
+    // pool is undefined behaviour, so skip straight to the overflow spill below.
+    VkResult r = VK_ERROR_OUT_OF_POOL_MEMORY;
+    if (VkDescriptorPool active = s.overflow.empty() ? s.descriptors : s.overflow.back()) {
+        ai.descriptorPool = active;
+        r = p_vkAllocateDescriptorSets(vk_device(), &ai, &set);
+        if (r == VK_SUCCESS) return set;
+    }
+    // A null set here is not benign: bind_sets skips it, the shader then runs with whatever set was bound
+    // before, and strict drivers (Mali-G68 / MediaTek, DNF Duel battle load) answer with DEVICE_LOST.
+    // Spill into a fresh pool instead; it is destroyed when this slot retires.
+    if (!s.overflow_failed && s.overflow.size() < 4) {
+        if (VkDescriptorPool pool = make_descriptor_pool()) {
+            ai.descriptorPool = pool;
+            if (p_vkAllocateDescriptorSets(vk_device(), &ai, &set) == VK_SUCCESS) {
+                s.overflow.push_back(pool);
+                log("nvn/vk: descriptor pool overflow (result %d at %u sets, texel %u+%u): using overflow pool %zu",
+                    int(r), s.sets_used, s.descs_used[VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER],
+                    s.descs_used[VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER], s.overflow.size());
+                return set;
+            }
+            p_vkDestroyDescriptorPool(vk_device(), pool, nullptr);
+        }
+        s.overflow_failed = true;  // out of memory, most likely: one attempt per submit is enough
+    }
+    log("nvn/vk: descriptor pool exhausted (vkAllocateDescriptorSets result %d at %u sets, texel %u+%u, "
+        "%zu overflow pools)",
+        int(r), s.sets_used, s.descs_used[VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER],
+        s.descs_used[VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER], s.overflow.size());
+    return VK_NULL_HANDLE;
 }
 
 // nvn.h: what nvnQueueFenceSync records and nvnSyncWait / nvnQueueFinish wait for. The synchronous path has nothing
