@@ -3,8 +3,11 @@
 // NX_MEM_LIMIT_GB (config.txt), else 60% of the phone's RAM.
 //
 // What it reads (NX_MEMGUARD, docs/nvn/android-perf/PHASE4.md H0/H1):
-//   statm (default)  resident pages from /proc/self/statm: the kernel's counters, no page-table walk. Resident >= Pss,
-//                    so the guard stays on the safe side.
+//   anon (default)   RssAnon + RssShmem from /proc/self/status: the pages the kernel cannot reclaim. Resident
+//                    (statm) also counts file pages (the mmap'ed game data, ~1.6 GB in a menu), which the kernel
+//                    drops under pressure, so a resident guard killed the game on an 8 GB phone while loading a
+//                    match even though anon was only ~1.4 GB. The resident figure is still logged for context.
+//   statm            resident pages from /proc/self/statm: the kernel's counters, no page-table walk.
 //   smaps            Pss from /proc/self/smaps_rollup, as before. That read walks every page-table entry of the
 //                    multi-GB guest heap under the mm lock: 38-63 ms on a Galaxy S23, and every mprotect, mmap,
 //                    munmap and page fault of the game waits behind it. It was the course's 45-60 ms main-thread
@@ -70,6 +73,11 @@ uint64_t kb_field(const char* path, const char* key) {
     return kb;
 }
 
+// RssAnon + RssShmem in bytes: heap, guest memory and shared GPU buffers, without the reclaimable file pages.
+uint64_t anon_shmem_bytes() {
+    return (kb_field("/proc/self/status", "RssAnon:") + kb_field("/proc/self/status", "RssShmem:")) << 10;
+}
+
 struct Read {
     std::atomic<uint64_t> begin{0}, end{0};
 };
@@ -95,7 +103,7 @@ void start_memory_guard() {
     if (gb <= 0) gb = ram > 0 ? ram * 0.6 : 6.0;
     const uint64_t limit = uint64_t(gb * double(1ull << 30));
     const char* m = std::getenv("NX_MEMGUARD");
-    const std::string mode = m ? m : "statm";
+    const std::string mode = m ? m : "anon";
     if (mode == "off") {
         log("memory: guard off (NX_MEMGUARD=off)");
         return;
@@ -104,6 +112,7 @@ void start_memory_guard() {
     std::thread([limit, gb, mode] {
         uint64_t ticks = 0, peak = 0, read_ns = 0, read_max = 0;
         bool smaps = mode == "smaps" || mode == "ab";
+        const bool anon = mode == "anon";
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             if (mode == "ab" && ticks && ticks % 160 == 0) {
@@ -113,14 +122,15 @@ void start_memory_guard() {
             Read& r = g_reads[g_read_next.fetch_add(1) % 16];
             uint64_t t0 = monotonic_ns();
             r.end = 0, r.begin = t0;
-            uint64_t f = smaps ? smaps_pss_bytes() : statm_resident_bytes();
+            uint64_t f = smaps ? smaps_pss_bytes() : anon ? anon_shmem_bytes() : statm_resident_bytes();
             uint64_t t1 = monotonic_ns();
             r.end = t1;
             read_ns += t1 - t0, read_max = std::max(read_max, t1 - t0);
             if (f > peak) peak = f;
             if (++ticks % 120 == 0) {
                 log("memory: %.2f GB %s (peak %.2f GB, limit %.1f GB), read avg %.2f ms, max %.2f ms",
-                    double(f) / double(1ull << 30), smaps ? "Pss (smaps)" : "resident (statm)",
+                    double(f) / double(1ull << 30),
+                    smaps ? "Pss (smaps)" : anon ? "anon+shmem" : "resident (statm)",
                     double(peak) / double(1ull << 30), gb, double(read_ns) / 120e6, double(read_max) / 1e6);
                 read_ns = read_max = 0;
                 log("memory: anon %llu MB, file %llu MB, swapped %llu MB (VmSwap) | system: MemAvailable %llu MB, SwapFree %llu MB",
@@ -131,8 +141,13 @@ void start_memory_guard() {
                     (unsigned long long)(kb_field("/proc/meminfo", "SwapFree:") >> 10));
             }
             if (f > limit) {
-                log("memory: %.2f GB is over the %.1f GB limit (NX_MEM_LIMIT_GB): stopping",
-                    double(f) / double(1ull << 30), gb);
+                log("memory: %.2f GB %s is over the %.1f GB limit (NX_MEM_LIMIT_GB): stopping "
+                    "(resident %.2f GB, anon %llu MB, file %llu MB, MemAvailable %llu MB)",
+                    double(f) / double(1ull << 30), anon ? "anon+shmem" : smaps ? "Pss" : "resident", gb,
+                    double(statm_resident_bytes()) / double(1ull << 30),
+                    (unsigned long long)(kb_field("/proc/self/status", "RssAnon:") >> 10),
+                    (unsigned long long)(kb_field("/proc/self/status", "RssFile:") >> 10),
+                    (unsigned long long)(kb_field("/proc/meminfo", "MemAvailable:") >> 10));
                 _exit(3);
             }
         }
