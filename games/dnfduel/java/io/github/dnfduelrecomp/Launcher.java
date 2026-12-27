@@ -367,9 +367,9 @@ public class Launcher extends Activity {
                 new String[] {"360p", "480p", "720p", "1080p"},
                 new String[] {"360p", "480p", "720p", "1080p"}, 3));
         options.add(new Option("NX_GFX_SCREEN_PCT", "Escala de renderizado", "Render Scale",
-                new String[] {"65", "75", "85", "90", "100", "125"},
-                new String[] {"65%", "75%", "85%", "90%", "100% (Nativa)", "125% (Super)"},
-                new String[] {"65%", "75%", "85%", "90%", "100% (Native)", "125% (Super)"}, 4));
+                new String[] {"40", "50", "65", "75", "85", "90", "100", "125"},
+                new String[] {"40% (GPU débil)", "50% (GPU débil)", "65%", "75%", "85%", "90%", "100% (Nativa)", "125% (Super)"},
+                new String[] {"40% (weak GPU)", "50% (weak GPU)", "65%", "75%", "85%", "90%", "100% (Native)", "125% (Super)"}, 6));
         options.add(new Option("NX_GFX_DYN_RES", "Resolución dinámica", "Dynamic Resolution",
                 new String[] {"0", "2"},
                 new String[] {"Desactivada (Nítida)", "Activada (Auto)"},
@@ -437,9 +437,9 @@ public class Launcher extends Activity {
                 new String[] {"Máxima (0.0)", "Alta (0.2)", "Media (0.5)", "Suave (1.0)"},
                 new String[] {"Max (0.0)", "High (0.2)", "Medium (0.5)", "Soft (1.0)"}, 1));
         options.add(new Option("NX_MAX_ANISO", "Filtrado anisotrópico", "Anisotropic Filtering",
-                new String[] {"1", "4", "8", "16"},
-                new String[] {"Desactivado (1x)", "4x", "8x", "16x"},
-                new String[] {"Off (1x)", "4x", "8x", "16x"}, 2));
+                new String[] {"1", "2", "4", "8", "16"},
+                new String[] {"Desactivado (1x)", "2x", "4x", "8x", "16x"},
+                new String[] {"Off (1x)", "2x", "4x", "8x", "16x"}, 3));
         options.add(new Option("NX_LOD_BIAS", "Sesgo mipmap (LOD Bias)", "Texture LOD Bias",
                 new String[] {"-0.5", "0", "0.5", "1"},
                 new String[] {"Extra nítido (-0.5)", "Nativo (0.0)", "Suave (+0.5)", "Bajo (+1.0)"},
@@ -456,6 +456,10 @@ public class Launcher extends Activity {
                 new String[] {"1", "0"},
                 new String[] {"Auto (Activado)", "Forzar omisión (Exp.)"},
                 new String[] {"Auto (On)", "Force Skip (Exp.)"}, 0));
+        options.add(new Option("NX_R11G11B10_NATIVE", "Formato HDR nativo (Mali/Xclipse)", "Native HDR format (Mali/Xclipse)",
+                new String[] {"0", "1"},
+                new String[] {"Automático (seguro)", "Nativo rápido (puede dar artefactos)"},
+                new String[] {"Auto (safe)", "Native fast (may show artifacts)"}, 0));
         options.add(new Option("NX_DISABLE_BLOOM", "Omitir bloom mips (Vulkan)", "Bloom Pass Skip (Vulkan)",
                 new String[] {"0", "1"},
                 new String[] {"Normal (Desactivado)", "Forzar omisión (Exp.)"},

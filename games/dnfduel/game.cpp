@@ -806,7 +806,7 @@ void game::after_init() {
                 if (v > hi) v = hi;
                 return v;
             };
-            screen_pct = env_int("NX_GFX_SCREEN_PCT", screen_pct, 50, 150);
+            screen_pct = env_int("NX_GFX_SCREEN_PCT", screen_pct, 40, 150);  // 40/50%: weak-GPU (small Mali) scales
             dyn_res = env_int("NX_GFX_DYN_RES", dyn_res, 0, 2);
             target_screen_pct = screen_pct;
             target_dyn_res = dyn_res;
@@ -834,7 +834,7 @@ void game::after_init() {
             // Resolution & dynamic resolution
             add_cvar("r.ScreenPercentage", screen_pct);
             add_cvar("r.DynamicRes.OperationMode", dyn_res ? 2 : 0);
-            add_cvar("r.DynamicRes.MinScreenPercentage", dyn_res ? 65 : screen_pct);
+            add_cvar("r.DynamicRes.MinScreenPercentage", dyn_res ? (screen_pct < 65 ? screen_pct : 65) : screen_pct);
             add_cvar("r.DynamicRes.MaxScreenPercentage", screen_pct);
             add_cvar("r.SecondaryScreenPercentage.GameViewport", 100);
 

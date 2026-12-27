@@ -98,8 +98,12 @@ bool native_r11g11b10() {
     if (s >= 0) return s == 1;
 #if defined(__ANDROID__)
     if (!vk_physical()) return false;  // asked before the device exists: not decided yet
-    // Mali and Xclipse GPUs produce NaNs and green/purple/black block artifacts with B10G11R11_UFLOAT; keep RGBA16F
-    if (is_mali() || is_xclipse()) {
+    // Mali and Xclipse GPUs produce NaNs and green/purple/black block artifacts with B10G11R11_UFLOAT; keep RGBA16F.
+    // NX_R11G11B10_NATIVE=1 opts into the native 4-byte format anyway: half the HDR-chain bandwidth, which is the
+    // binding constraint on small Mali parts (G57 MC2: fence wait 22-24 ms/frame at 65% scale), at the risk of the
+    // artifacts above. Default stays safe; the launcher exposes it as an advanced option.
+    const char* native_opt = std::getenv("NX_R11G11B10_NATIVE");
+    if ((is_mali() || is_xclipse()) && !(native_opt && native_opt[0] == '1')) {
         log("nvn/vk: Mali/Xclipse GPU detected: R11G11B10F kept as RGBA16F to prevent HDR post-process artifacts");
         state.store(0, std::memory_order_release);
         return false;
